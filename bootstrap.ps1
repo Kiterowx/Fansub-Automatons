@@ -1,4 +1,6 @@
+param([string]$ResultFile)
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 
 function Get-ArchiveHash($Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -21,6 +23,7 @@ try {
         $cache = Join-Path $env:LOCALAPPDATA 'Kiterow\Fansub Automatons\downloads'
         [IO.Directory]::CreateDirectory($cache) | Out-Null
         $archive = Join-Path $cache ($asset.sha256.Substring(0, 12) + '-' + $asset.file)
+        if ((Test-Path -LiteralPath $archive -PathType Leaf) -and (Get-ArchiveHash $archive) -ne $asset.sha256) { Remove-Item -LiteralPath $archive -Force }
         if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
             $pending = $archive + '.' + [guid]::NewGuid().ToString('N') + '.part'
             try {
@@ -34,13 +37,19 @@ try {
     }
     if ((Get-ArchiveHash $archive) -ne $asset.sha256) { throw 'The Python archive failed SHA-256 verification.' }
 
-    $destination = [IO.Path]::GetFullPath($env:FANSUB_BOOTSTRAP)
+    $pythonRoot = $env:FANSUB_BOOTSTRAP
+    if (-not $pythonRoot) {
+        if ($asset.file -notmatch '^python-(\d+\.\d+\.\d+)\.zip$') { throw 'Invalid Python version.' }
+        $pythonRoot = Join-Path $env:LOCALAPPDATA ('Kiterow\Fansub Automatons\python-' + $Matches[1])
+    }
+    $destination = [IO.Path]::GetFullPath($pythonRoot)
     [IO.Directory]::CreateDirectory($destination) | Out-Null
     $lock = [IO.File]::Open((Join-Path $destination 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
         $python = Join-Path $destination 'tools\python.exe'
+        $library = Join-Path $destination 'tools\python313.dll'
         $marker = Join-Path $destination 'verified.sha256'
-        if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne $asset.sha256) {
+        if (-not (Test-Path -LiteralPath $marker) -or (Get-Content -LiteralPath $marker -Raw).Trim() -ne $asset.sha256 -or -not (Test-Path -LiteralPath $python -PathType Leaf) -or -not (Test-Path -LiteralPath $library -PathType Leaf)) {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $zip = [IO.Compression.ZipFile]::OpenRead($archive)
             try {
@@ -55,15 +64,16 @@ try {
             } finally {
                 $zip.Dispose()
             }
-            foreach ($binary in @($python, (Join-Path $destination 'tools\python313.dll'))) {
-                $signature = Get-AuthenticodeSignature -LiteralPath $binary
-                if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*O=Python Software Foundation,*') {
-                    throw 'Python publisher signature could not be verified.'
-                }
-            }
-            [IO.File]::WriteAllText($marker, $asset.sha256)
         }
+        foreach ($binary in @($python, $library)) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $binary
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike '*O=Python Software Foundation,*') {
+                throw 'Python publisher signature could not be verified.'
+            }
+        }
+        [IO.File]::WriteAllText($marker, $asset.sha256)
         if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'The private Python installation is incomplete.' }
+        if ($ResultFile) { [IO.File]::WriteAllText($ResultFile,$python) }
     } finally {
         $lock.Dispose()
     }

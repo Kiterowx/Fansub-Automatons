@@ -17,7 +17,7 @@ import venv
 from installer_deploy import activate, atomic_write, encoded, recover_pending
 from installer_tools import install_tools
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 ROOT = Path(__file__).resolve().parent
 MODULES = ("png2ass", "automask", "automotion", "chrono_audio")
 CHOICES = (*MODULES,"autoblur","all")
@@ -138,7 +138,7 @@ def main(argv=None):
         parser.error('Use Install.cmd to prepare the supported private Python.')
     root = (args.home or Path(os.environ['LOCALAPPDATA'])/'Kiterow/Fansub Automatons').expanduser().resolve()
     aegisub = (args.aegisub or Path(os.environ['APPDATA'])/'Aegisub').expanduser().resolve()
-    if root==root.parent or len(root.parts)<3:
+    if root==root.parent:
         parser.error('Choose a dedicated installation folder.')
     requested = set((*MODULES,'autoblur') if 'all' in args.modules else args.modules)
     guard = child_guard()

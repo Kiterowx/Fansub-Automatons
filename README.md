@@ -25,6 +25,14 @@ The installer sets up Python 3.13.7, Python libraries, FFmpeg, FFprobe, SCXvid a
 
 ## Installation
 
+### From Aegisub
+
+With Hephaestus Fansubber installed, open **Hephaestus Fansubber → Install → All automatons**. The installer downloads the latest stable release from this repository, verifies its SHA-256 checksum and sets up the shared environment. When it finishes, select **Automation → Rescan Autoload Dir**.
+
+The Install menu also checks for new releases when a backend is already installed. Verified downloads are reused. A failed download leaves the installed environment available.
+
+### Manual installation
+
 1. Download and extract the Fansub Automatons package, or clone its repository. Close Aegisub before installing.
 2. Open PowerShell in that folder and run:
 
@@ -70,15 +78,15 @@ The **Hephaestus Fansubber** menu provides access to the tools and their setting
 | Automatons | Open Auto Drawing, Auto Mask, Auto Motion, Auto Timing or Auto Blur. |
 | Install | Install or repair the backend, media tools and Auto Mask models. |
 | Check | Check component status. **Details** shows diagnostic information. |
-| Configure | Choose the backend and environment folders, and select CPU or CUDA. |
+| Configure | Choose the installation folder and select CPU or CUDA. |
 
 Auto Mask downloads its models during installation. Vocal separation models are downloaded the first time each profile is used.
 
-Keep the extracted package folder: Hephaestus saves its path to run the installer for updates and repairs. The tools run from the environment installed in the user's folder.
+The Install menu keeps downloaded release packages in the user's installation folder. A package extracted manually can be removed after installation. The tools run from the installed environment.
 
 ## Updates and recovery
 
-To update, run `Install.cmd` from the folder containing the new version. The installer reuses compatible components, checks the environment and activates the changes once verification is complete.
+To update, open **Hephaestus Fansubber → Install → All automatons**, or run `Install.cmd` from the folder containing the new version. The installer reuses compatible components, checks the environment and activates the changes once verification is complete.
 
 Hephaestus replaces the previous Auto macros. Recognized shortcuts are migrated, and replaced files are backed up to `Aegisub Maintenance\Fansub Automatons` in the Documents folder. Previous Python environments are kept.
 

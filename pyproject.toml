@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fansub-automatons"
-version = "1.2.0"
+version = "1.2.1"
 description = "Shared backend for Hephaestus Fansubber"
 requires-python = ">=3.11,<3.14"
 license = {text = "MIT"}
