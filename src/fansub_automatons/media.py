@@ -1,4 +1,3 @@
-"""Media executables owned by the shared Fansub Automatons installation."""
 import os
 from pathlib import Path
 import shutil

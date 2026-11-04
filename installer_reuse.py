@@ -1,4 +1,3 @@
-"""Reuse verified compatible Python packages without changing their installation."""
 import argparse
 import base64
 import csv

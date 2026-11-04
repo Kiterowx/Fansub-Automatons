@@ -1,4 +1,3 @@
-"""Fansub Automatons installer. Executed by the private, verified Python bootstrap."""
 import argparse
 import contextlib
 import hashlib
