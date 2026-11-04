@@ -1,0 +1,538 @@
+{
+  "dependencyControlFeedFormatVersion": "0.4.0",
+  "name": "Kite Aegisub Scripts",
+  "description": "Kiterow Automation 4 macros and shared modules for Aegisub",
+  "baseUrl": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+  "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+  "fileBaseUrl": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/",
+  "localFileBasePath": "./",
+  "maintainer": "Kiterow",
+  "knownFeeds": {
+    "DependencyControl": "https://raw.githubusercontent.com/TypesettingTools/DependencyControl/publish/DependencyControl.json",
+    "a-mo": "https://raw.githubusercontent.com/TypesettingTools/Aegisub-Motion/DepCtrl/DependencyControl.json",
+    "aka": "https://raw.githubusercontent.com/Akatmks/Akatsumekusa-Aegisub-Scripts/master/DependencyControl.json",
+    "arch": "https://raw.githubusercontent.com/TypesettingTools/arch1t3cht-Aegisub-Scripts/main/DependencyControl.json",
+    "ASSFoundation": "https://raw.githubusercontent.com/TypesettingTools/ASSFoundation/master/DependencyControl.json",
+    "Functional": "https://raw.githubusercontent.com/TypesettingTools/Functional/master/DependencyControl.json",
+    "myaamori": "https://raw.githubusercontent.com/TypesettingTools/Myaamori-Aegisub-Scripts/master/DependencyControl.json",
+    "SubInspector": "https://raw.githubusercontent.com/TypesettingTools/SubInspector/master/DependencyControl.json",
+    "zeref": "https://raw.githubusercontent.com/TypesettingTools/zeref-Aegisub-Scripts/main/DependencyControl.json",
+    "Yutils": "https://raw.githubusercontent.com/TypesettingTools/Yutils/master/DependencyControl.json"
+  },
+  "macros": {
+    "kite.Hephaestus": {
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "default": true,
+          "version": "1.2.0",
+          "released": "2026-11-03",
+          "requiredModules": [
+            {
+              "moduleName": "tstools.Yutils",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/Yutils/master/DependencyControl.json",
+              "version": "1.0.0"
+            },
+            {
+              "version": "2.3.0",
+              "url": "https://github.com/TypesettingTools/zeref-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/zeref-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "ZF.main"
+            },
+            {
+              "version": "1.0.2",
+              "url": "https://github.com/Akatmks/Akatsumekusa-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Akatmks/Akatsumekusa-Aegisub-Scripts/master/DependencyControl.json",
+              "moduleName": "aka.command"
+            },
+            {
+              "moduleName": "kite.AssContext",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.Automatons",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "1.2.0"
+            },
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.MotionEngine",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "3.8.2"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "version": "2.0.1",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.ShapeOptimizer"
+            },
+            {
+              "moduleName": "kite.Timing",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "1.5.0"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.2"
+            }
+          ],
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/autoload/kite.Hephaestus.lua",
+              "localFilePath": "automation/autoload/kite.Hephaestus.lua",
+              "sha1": "9A2F218E58DA485CB6B299E0E6D98D8F04CB60A2"
+            }
+          ]
+        }
+      },
+      "name": "Hephaestus Fansubber",
+      "description": "Auto Blur, Motion, Mask, Drawing and Timing, with shared installation and diagnostics."
+    },
+    "kite.ChronoSuite": {
+      "name": "Chrono Suite",
+      "description": "Suite for subtitle timing, QC, cleanup, and workflow toolkit",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "1.8.0",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/autoload/kite.ChronoSuite.lua",
+              "localFilePath": "automation/autoload/kite.ChronoSuite.lua",
+              "sha1": "B487D35732C42C2A750873B5968A40CF43B96DB6"
+            }
+          ],
+          "requiredModules": [
+            {
+              "version": "2.0.3",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.UI"
+            },
+            {
+              "version": "1.5.0",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.Timing"
+            },
+            {
+              "version": "2.0.1",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.PyBridge"
+            },
+            {
+              "version": "2.0.1",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.PyBridge"
+            },
+            {
+              "version": "2.0.0",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.Core"
+            },
+            {
+              "version": "2.0.0",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.Core"
+            },
+            {
+              "version": "1.4.0",
+              "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "moduleName": "kite.EventOps"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "modules": {
+    "kite.AssContext": {
+      "name": "kite.AssContext",
+      "description": "Shared ASS context, temporal evaluation and color primitives",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "2.0.1",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/AssContext.lua",
+              "localFilePath": "automation/include/kite/AssContext.lua",
+              "sha1": "9B3C003F87A839441B4512921ED31036963DDA49"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.Core": {
+      "name": "kite.Core",
+      "description": "Shared primitives, line operations and lightweight ASS parsing for Kite macros",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "2.0.0",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/Core.lua",
+              "localFilePath": "automation/include/kite/Core.lua",
+              "sha1": "484214CA79B76F2EA5CC332BE922019BAB8AF9D0"
+            }
+          ],
+          "requiredModules": []
+        }
+      }
+    },
+    "kite.EventOps": {
+      "name": "kite.EventOps",
+      "description": "Shared dialogue-event transformations for Kite macros",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "1.4.0",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/EventOps.lua",
+              "localFilePath": "automation/include/kite/EventOps.lua",
+              "sha1": "40FD2AF5C98BAF077E4122714B4C2A5BA9E9A35A"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.MotionEngine": {
+      "name": "kite.MotionEngine",
+      "description": "Shared motion engine for Moka Motion and AutoMotion",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "3.8.2",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/MotionEngine.lua",
+              "localFilePath": "automation/include/kite/MotionEngine.lua",
+              "sha1": "C7691DE57788BB84048B992ED38A6686CD7EEC46"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "tstools.Yutils",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/Yutils/master/DependencyControl.json",
+              "version": "1.0.0"
+            },
+            {
+              "moduleName": "a-mo.LineCollection",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/Aegisub-Motion/DepCtrl/DependencyControl.json",
+              "version": "1.3.0"
+            },
+            {
+              "moduleName": "a-mo.Tags",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/Aegisub-Motion/DepCtrl/DependencyControl.json",
+              "version": "1.3.4"
+            },
+            {
+              "moduleName": "l0.ASSFoundation",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/ASSFoundation/master/DependencyControl.json",
+              "version": "0.5.0"
+            },
+            {
+              "moduleName": "arch.Math",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/arch1t3cht-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "0.1.10"
+            },
+            {
+              "moduleName": "arch.Perspective",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/arch1t3cht-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "1.2.1"
+            },
+            {
+              "moduleName": "arch.Util",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/arch1t3cht-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "0.1.0"
+            },
+            {
+              "moduleName": "ZF.main",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/zeref-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.3.0"
+            },
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.AssContext",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.ShapeOptimizer",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.PyBridge": {
+      "name": "kite.PyBridge",
+      "description": "Shared process, filesystem and project-media utilities for Kite macros",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "2.0.1",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/PyBridge.lua",
+              "localFilePath": "automation/include/kite/PyBridge.lua",
+              "sha1": "147FADFB47DEF4E6356FEED1B9FCE66330347ADD"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "aka.command",
+              "feed": "https://raw.githubusercontent.com/Akatmks/Akatsumekusa-Aegisub-Scripts/master/DependencyControl.json",
+              "version": "1.0.2"
+            }
+          ]
+        }
+      }
+    },
+    "kite.ShapeOptimizer": {
+      "name": "kite.ShapeOptimizer",
+      "description": "Shared ASS drawing validation and vector-shape optimization",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "2.0.1",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/ShapeOptimizer.lua",
+              "localFilePath": "automation/include/kite/ShapeOptimizer.lua",
+              "sha1": "C4F8C2D6D325DA3756D3724974CD8449C34B0A96"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.AssContext",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.Timing": {
+      "name": "kite.Timing",
+      "description": "Voice-timing engines: multi-signal/waveform onset detection and legacy silence timing",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "1.5.0",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/Timing.lua",
+              "localFilePath": "automation/include/kite/Timing.lua",
+              "sha1": "040F4417E43BC3FB9C8E7FB5D0A350DAA99BBE11"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.UI",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "kite.AssContext",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.UI": {
+      "name": "kite.UI",
+      "description": "Shared Kite dialogs, settings persistence and action utilities",
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "version": "2.0.3",
+          "released": "2026-11-03",
+          "default": true,
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/UI.lua",
+              "localFilePath": "automation/include/kite/UI.lua",
+              "sha1": "87470390B2E344F882FBB3324BF19609CA6A643B"
+            }
+          ],
+          "requiredModules": [
+            {
+              "moduleName": "kite.Core",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.0"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            }
+          ]
+        }
+      }
+    },
+    "kite.Automatons": {
+      "author": "Kiterow",
+      "url": "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
+      "channels": {
+        "main": {
+          "default": true,
+          "version": "1.2.0",
+          "released": "2026-11-03",
+          "requiredModules": [
+            {
+              "moduleName": "kite.UI",
+              "version": "2.0.2",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"
+            },
+            {
+              "moduleName": "kite.PyBridge",
+              "feed": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
+              "version": "2.0.1"
+            },
+            {
+              "moduleName": "l0.dkjson",
+              "feed": "https://raw.githubusercontent.com/TypesettingTools/DependencyControl/publish/DependencyControl.json",
+              "version": "0.7.0"
+            }
+          ],
+          "files": [
+            {
+              "name": ".lua",
+              "url": "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/automation/include/kite/Automatons.lua",
+              "localFilePath": "automation/include/kite/Automatons.lua",
+              "sha1": "9E2A49E193A999D90DD5AC7A7198503FA72E778B"
+            }
+          ]
+        }
+      },
+      "name": "kite.Automatons",
+      "description": "Fansub Automatons runtime and Hephaestus services"
+    }
+  }
+}

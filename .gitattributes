@@ -1,0 +1,4 @@
+* text=auto eol=lf
+vendor/lua/** -text
+*.dll binary
+*.exe binary
