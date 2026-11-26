@@ -1,14 +1,14 @@
 local DependencyControl = require("l0.DependencyControl")
 local depctrl = DependencyControl({
     name = "kite.Timing",
-    version = "1.5.0",
+    version = "1.5.2",
     description = "Voice-timing engines: multi-signal/waveform onset detection and legacy silence timing",
     author = "Kiterow",
     url = "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
     moduleName = "kite.Timing",
     feed = "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
     {
-        {"kite.Core", version = "2.0.0", feed= "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
+        {"kite.Core", version = "2.0.3", feed= "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.PyBridge", version = "2.0.1", feed= "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.UI", version = "2.0.1", feed= "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.AssContext", version = "2.0.1", feed= "https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
@@ -16,7 +16,7 @@ local depctrl = DependencyControl({
 })
 depctrl:requireModules()
 
-local moduleVersion = "1.5.0"
+local moduleVersion = "1.5.2"
 local function tryRequire(name) local ok, value = pcall(require, name); if ok then return value end end
 local Core = assert(tryRequire("kite.Core"), "kite.Core is required")
 local LineOps = assert(tryRequire("kite.Core"), "kite.Core is required").LineOps
@@ -221,7 +221,7 @@ end
 
 local function detectTimeScale(header, values)
     header = tostring(header or ""):lower()
-    if header:find("ms", 1, true) or header:find("millisecond", 1, true) then return 1 end
+    if header:match("%f[%a]ms%f[%A]") or header:find("millisecond", 1, true) then return 1 end
     if header:find("sec", 1, true) or header:find("time_s", 1, true) then return 1000 end
     local maxAbs, n, fractional = 0, 0, false
     for _, v in ipairs(values) do
@@ -286,7 +286,7 @@ local function parseSilenceFile(path)
         local ss = line:match("silence_start:%s*(-?[%d%.]+)")
         if ss then cur = tonumber(ss) and tonumber(ss) * 1000 or nil end
         local se = line:match("silence_end:%s*(-?[%d%.]+)")
-        if se and cur then
+        if se and cur and tonumber(se) * 1000 > cur then
             local e = tonumber(se) * 1000
             if e > cur then out[#out + 1] = { b = cur, e = e } end
             cur = nil
@@ -562,7 +562,7 @@ local function buildSignals(paths)
     if paths.env ~= "" then
         sig.env = parseEnvFile(paths.env)
     end
-    if paths.waveEnv then sig.env = paths.waveEnv end
+    if not sig.env and paths.waveEnv then sig.env = paths.waveEnv end
     if #sig.sources == 0 and #sig.flux_on > 0 and #sig.flux_off > 0 then
         local list = fluxIntervals(sig.flux_on, sig.flux_off)
         if #list > 0 then
@@ -882,10 +882,10 @@ function Lzt.parseLazyFile(fp, t)
     local segs = {}; local fh = io.open(fp, "r"); if not fh then return segs end
     local cs = nil
     for l in fh:lines() do
-        local ss = l:match("silence_start:%s*([%d%.]+)")
-        if ss then cs = tonumber(ss) * 1000 end
-        local se, sd = l:match("silence_end:%s*([%d%.]+)%s*|%s*silence_duration:%s*([%d%.]+)")
-        if se and cs then
+        local ss = l:match("silence_start:%s*(-?[%d%.]+)")
+        if ss then cs = math.max(0, tonumber(ss) * 1000) end
+        local se, sd = l:match("silence_end:%s*(-?[%d%.]+)%s*|%s*silence_duration:%s*([%d%.]+)")
+        if se and cs and tonumber(se) * 1000 > cs then
             local dms = tonumber(sd) * 1000
             if dms >= ((Lzt.lazyConfig.thresholds[t] and Lzt.lazyConfig.thresholds[t].min_silence_dur) or 100) then
                 table.insert(segs, { start = cs, ["end"] = tonumber(se) * 1000, duration = dms, threshold = t })
@@ -1261,10 +1261,10 @@ function Lzt.mergeSilenceToIntervals(files)
         if fh then
             local cur
             for line in fh:lines() do
-                local ss = line:match("silence_start:%s*([%d%.]+)")
-                if ss then cur = tonumber(ss) * 1000 end
-                local se = line:match("silence_end:%s*([%d%.]+)")
-                if se and cur then
+                local ss = line:match("silence_start:%s*(-?[%d%.]+)")
+                if ss then cur = math.max(0, tonumber(ss) * 1000) end
+                local se = line:match("silence_end:%s*(-?[%d%.]+)")
+                if se and cur and tonumber(se) * 1000 > cur then
                     table.insert(all, { start = cur, ["end"] = tonumber(se) * 1000, threshold = threshold })
                     cur = nil
                 end
@@ -1459,9 +1459,9 @@ function Lzt.parseLazyFileTable(fp, t)
     for l in fh:lines() do
         local hours, minutes, seconds = l:match("Duration:%s*(%d+):(%d+):([%d%.]+)")
         if hours then dur = (tonumber(hours) * 3600 + tonumber(minutes) * 60 + tonumber(seconds)) * 1000 end
-        local ss = l:match("silence_start:%s*([%d%.]+)"); if ss then cur = tonumber(ss) * 1000 end
-        local se, sd = l:match("silence_end:%s*([%d%.]+)%s*|%s*silence_duration:%s*([%d%.]+)")
-        if se and cur then
+        local ss = l:match("silence_start:%s*(-?[%d%.]+)"); if ss then cur = math.max(0, tonumber(ss) * 1000) end
+        local se, sd = l:match("silence_end:%s*(-?[%d%.]+)%s*|%s*silence_duration:%s*([%d%.]+)")
+        if se and cur and tonumber(se) * 1000 > cur then
             local dms = tonumber(sd) * 1000
             if dms >= ((Lzt.lazyConfig.thresholds[t] and Lzt.lazyConfig.thresholds[t].min_silence_dur) or 100) then
                 table.insert(segs, { start = cur, ["end"] = tonumber(se) * 1000, duration = dms, threshold = t })
@@ -1773,12 +1773,8 @@ local function formatTime(ms)
 end
 
 local function visibleText(text)
-    local parts, hadDrawing = {}, false
-    for _, section in ipairs(LineOps.scanSections(text)) do
-        if section.type == "text" then parts[#parts + 1] = section.text
-        elseif section.type == "drawing" then hadDrawing = true end
-    end
-    return table.concat(parts), hadDrawing
+    local analysis = LineOps.analyzeText(text)
+    return analysis.visible_raw, analysis.has_drawing
 end
 
 local function transformDuration(text, duration)
@@ -3959,73 +3955,79 @@ end
 function M.read(path, progress, checkCancelled)
     progress = progress or function() end
     checkCancelled = checkCancelled or function() end
-    progress("Smart Split: leyendo onda...", 0)
+    progress("Reading waveform...", 0)
     local file, message = io.open(path, "rb")
     if not file then error(message, 0) end
     local content = file:read("*a")
     file:close()
-    if not content then error("No se pudo leer el JSON de onda.", 0) end
+    if not content then error("Could not read the waveform JSON.", 0) end
     local arrays = {}
     local skeleton = content:gsub('("peaks"%s*:%s*)(%b[])', function(key, array)
         checkCancelled()
-        if not integerArray:match(array) then error("Lista de picos inválida en un nivel de la onda.", 0) end
+        if not integerArray:match(array) then error("A waveform level contains an invalid peak list.", 0) end
         arrays[#arrays+1] = array
         return key .. '"Smart SplitPeaks' .. #arrays .. '"'
     end)
     content = nil
     checkCancelled()
     local json = require("json")
-    local ok, meta = pcall(json.decode, skeleton, json.decode.strict)
+    local decode = json.decode
+    local ok, meta
+    if type(decode) == "table" then
+        ok, meta = pcall(decode, skeleton, decode.strict)
+    else
+        ok, meta = pcall(decode, skeleton)
+    end
     skeleton = nil
     if not ok or type(meta) ~= "table" or meta.type ~= "waveform" or meta.version ~= 1 then
-        error("JSON inválido: se necesita una onda Wave2json versión 1.", 0)
+        error("Expected a Wave2json version 1 waveform.", 0)
     end
     if meta.pointLayout ~= "interleavedMinMax" or type(meta.levels) ~= "table" then
-        error("La onda debe contener niveles con pares mínimo/máximo.", 0)
+        error("Waveform levels must contain minimum and maximum pairs.", 0)
     end
     local best
     for _, level in ipairs(meta.levels) do
         local pm, count = Core.finiteNumber(level.pointMs), Core.finiteNumber(level.points)
         local index = type(level.peaks) == "string" and tonumber(level.peaks:match("^Smart SplitPeaks(%d+)$"))
         if not pm or pm <= 0 or not count or count < 1 or count ~= floor(count) or not index or not arrays[index] then
-            error("Un nivel contiene resolución, puntos o picos inválidos.", 0)
+            error("A waveform level has an invalid resolution, point count or peak list.", 0)
         end
         if not best or pm < best.pm then best = {pm=pm, count=count, index=index} end
     end
-    if not best then error("La onda no contiene niveles.", 0) end
+    if not best then error("The waveform has no levels.", 0) end
     local duration = Core.finiteNumber(meta.durationMs)
     local origin = meta.sourceStartMs == nil and 0 or Core.finiteNumber(meta.sourceStartMs)
     if not origin or origin < 0 or not duration or duration <= 0 or
         abs(best.count * best.pm - duration) > best.pm + 0.001 then
-        error("La duración o el desplazamiento temporal de la onda es inválido.", 0)
+        error("The waveform duration or time offset is invalid.", 0)
     end
     if meta.sourceEndMs ~= nil then
         local finish = Core.finiteNumber(meta.sourceEndMs)
         if not finish or finish <= origin or abs((finish-origin)-duration) > best.pm + 1 then
-            error("El rango de origen no corresponde a la duración de la onda.", 0)
+            error("The source range does not match the waveform duration.", 0)
         end
     end
     local array = arrays[best.index]:sub(2, -2)
     arrays, meta = nil, nil
     collectgarbage("collect")
     if array:match("^%s*,") or array:match(",%s*$") or array:match(",%s*,") then
-        error("Lista de picos inválida.", 0)
+        error("Invalid waveform peak list.", 0)
     end
     local prefix, count, pending, sum = {[0]=0}, 0, nil, 0
     for token in array:gmatch("[^,]+") do
         token = trim(token)
         local value = token:match("^%-?%d+$") and Core.finiteNumber(token)
-        if not value or value < -32768 or value > 32767 then error("Pico inválido: se requieren enteros s16.", 0) end
+        if not value or value < -32768 or value > 32767 then error("Waveform peaks must be signed 16-bit integers.", 0) end
         if pending == nil then pending = value else
-            if pending > value then error("Un par de picos tiene el mínimo mayor que el máximo.", 0) end
+            if pending > value then error("A peak pair has a minimum greater than its maximum.", 0) end
             count = count+1
             sum = sum + max(abs(pending), abs(value))
             prefix[count] = sum
             pending = nil
-            if count % 100000 == 0 then progress("Smart Split: leyendo picos...", 15*count/best.count) end
+            if count % 100000 == 0 then progress("Reading waveform peaks...", 15*count/best.count) end
         end
     end
-    if pending ~= nil or count ~= best.count then error("La cantidad de pares no coincide con points.", 0) end
+    if pending ~= nil or count ~= best.count then error("The number of peak pairs differs from the declared point count.", 0) end
     return {prefix=prefix, n=count, point_ms=best.pm, origin=origin, duration=duration}
 end
 

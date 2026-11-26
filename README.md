@@ -1,97 +1,79 @@
-# Fansub Automatons
+# Hephaestus Fansubber
 
-English | [Español](README.es.md)
+![Hephaestus Fansubber](assets/hephaestus.svg)
 
-Fansub Automatons is the backend for [Hephaestus Fansubber](https://github.com/Kiterowx/Kite-Aegisub-Scripts), providing image, video and audio processing from Aegisub. Its tools share a Python package and runtime environment.
+Hephaestus Fansubber adds seven tools for typesetting, timing and muxing to Aegisub on Windows.
 
-## Tools
+| Tool    | What it does                                                                       |
+| ------- | ---------------------------------------------------------------------------------- |
+| Drawing | Convert images, SVG files and image sequences into ASS drawings.                   |
+| Mask    | Select a surface, mask a sign and reconstruct the background behind it.            |
+| Motion  | Track a region of the video and apply its motion to selected subtitle lines.       |
+| Warp    | Adjust a sign's perspective or mesh across layers and restore its original events. |
+| Timing  | Time dialogue, analyze speech, isolate vocals and export waveforms or keyframes.   |
+| Blur    | Sample the video to match a sign's blur to its surroundings.                       |
+| Muxing  | Combine video, audio, subtitles, chapters, fonts and other attachments in an MKV.  |
 
-| Tool | Backend features |
-| --- | --- |
-| Auto Drawing | Convert images, SVG files and image sequences to ASS drawings. |
-| Auto Mask | Detect surfaces, create masks and reconstruct backgrounds. |
-| Auto Motion | Track motion and generate tracking data for signs. |
-| Auto Timing | Separate vocals, generate audio signals and waveforms, and extract keyframes. |
+## Install
 
-Hephaestus also includes Auto Blur, which runs its analysis within Aegisub.
+1. On Windows 10 or 11 x64, download `hephaestus.exe` from the [Windows release](https://github.com/Kiterowx/Fansub-Automatons/releases/tag/v2.0.0) and close Aegisub.
+2. Run the installer and choose **Install all**, or select individual tools. The installer shows the estimated download size. It downloads the selected components into the installation folder.
+3. Choose **Open Aegisub**. The tools appear under **Automation → Hephaestus Fansubber → Automata**.
 
-## Requirements
+With all seven tools and Aegisub selected, a new CPU installation downloads about 1.37 GB and uses about 2.20 GB on NTFS. A new CUDA installation downloads about 5.68 GB and requires at least 6.49 GB of free space on NTFS. The installer reuses cached components.
 
-- Windows x64 and 64-bit Aegisub with LuaJIT and Lua 5.2 compatibility.
-- An Internet connection to download tools, libraries and models.
-- The installer requires **6 GiB of free space for CPU** or **14 GiB for CUDA** to create a new environment. These figures include a 2 GiB reserve; models and working files need additional space.
+The installer uses the copies of `curl.exe` and `tar.exe` supplied with Windows. Automatic detection uses a compatible 64-bit Aegisub build with LuaJIT and video frame access. For a portable Aegisub, choose its profile folder and use the existing copy. If the bundled editor reports a startup error in a deeply nested folder, choose a shorter installation path.
 
-The installer sets up Python 3.13.7, Python libraries, FFmpeg, FFprobe, SCXvid and Lua dependencies. It checks file integrity with SHA-256 and verifies Python Software Foundation signatures before using the interpreter.
+The default installation folder is `%LOCALAPPDATA%\Kiterow\Hephaestus`. The installer places the macro in `automation/autoload` and its Lua modules in `automation/include` under the selected Aegisub profile. The macro reads the installation location from `config/kite.Automatons.json`, launches the active executable and exchanges requests over a local Windows named pipe. Editors that need Aegisub video frames use shared memory.
 
-## Installation
+To update, run the new executable, select the same Aegisub profile and installation folder, and choose **Update installed**. If all seven tools are installed, the button reads **Update all**. The installer checks files by content and downloads missing or changed components. If a download stops, run the same executable again.
 
-### From Aegisub
+Shortcuts and favorites stay in your Aegisub profile. If a shortcut points to a renamed command, reassign it in Aegisub's hotkey settings.
 
-With Hephaestus Fansubber installed, open **Hephaestus Fansubber → Install → All automatons**. The installer downloads the latest stable release from this repository, verifies its SHA-256 checksum and sets up the shared environment. When it finishes, select **Automation → Rescan Autoload Dir**.
+When upgrading from the Python edition (1.2.0 or 1.2.1), the installer checks the new tools before removing files it recognizes from the previous runtime. It keeps projects, locally modified files and Python environments with additional packages. If a program has an old file open, close it and run the installer again.
 
-The Install menu also checks for new releases when a backend is already installed. Verified downloads are reused. A failed download leaves the installed environment available.
-
-### Manual installation
-
-1. Download and extract the Fansub Automatons package, or clone its repository. Close Aegisub before installing.
-2. Open PowerShell in that folder and run:
-
-   ```powershell
-   .\Install.cmd
-   ```
-
-3. When installation finishes, open Aegisub and select **Automation → Rescan Autoload Dir**. The tools appear under **Hephaestus Fansubber → Automatons**.
-
-Installation is per user and uses these default locations:
-
-| Content | Folder |
-| --- | --- |
-| Python environment, tools and models | `%LOCALAPPDATA%\Kiterow\Fansub Automatons` |
-| Aegisub scripts and modules | `%APPDATA%\Aegisub\automation` |
-
-All subtitle projects for the same user share this environment. By default, Auto Mask models are stored in `models` and vocal separation models in `models\audio`, inside the environment folder.
-
-For a portable profile, specify the folder that contains `automation`:
+This PowerShell command installs Drawing on its own.
 
 ```powershell
-.\Install.cmd --aegisub "D:\Aegisub"
+.\hephaestus.exe install --modules drawing 2>&1 | Out-Host
 ```
 
-The `auto` mode selects CPU or CUDA based on the NVIDIA driver. To select CPU explicitly during installation:
+Use `--home` to choose the installation folder and `--aegisub` to specify a portable Aegisub profile.
+
+## Use
+
+Select the subtitle lines you want to edit. Open the video for frame-based tools, then apply your changes in the tool window. **Edit → Undo** restores the previous subtitle events.
+
+In Mask, choose **Magnetic lasso** and click along an edge to place anchors. Press Enter to finish the selection. Choose **Correct edge** to redraw part of an existing boundary. In Warp, select **Texture** and Alt-click a glyph to edit it individually. Drag a numeric slider to adjust its value or click its number to enter an exact value.
+
+In Motion, drag the handles or choose **Pick four corners** and click around the sign. Right-click to undo the last point. In Blur, **Sample X (ASS)** and **Sample Y (ASS)** use the subtitle resolution.
+
+Muxing reads the current subtitle events, including unsaved edits. Save changes to embedded fonts or graphics before muxing. To use only the chapters from another MKV, add the file, clear its track checkboxes and select it under **Chapters**. Choose **Muxing → Tagged release** to set the release group, title, track languages and chapters.
+
+Timing uses SCXvid for keyframe export. Vocal separation runs in its own Python and PyTorch environment. The fast profile uses MDX-Net and the quality profile uses BS-RoFormer. Speech detection runs on the CPU. Mask can also use CUDA or DirectML when available. With a compatible NVIDIA driver, the installer downloads the CUDA libraries for the selected tools. Use `install --device cpu` for a CPU installation.
+
+## Build
+
+Use Rust with the Windows x64 MSVC toolchain, the C++ build tools and the Windows SDK. In a developer PowerShell, set `HEPHAESTUS_RELEASE_PUBLIC_KEY` to the 64-digit hexadecimal public key of your Ed25519 signing pair. Run `.\build-native.ps1` to compile the application and the package builder. A native x64 MSVC build writes both executables to the Cargo target directory under `release`.
+
+To package a release, run the commands below from the repository root with Python 3.13 x64. Set `$resources` to the active release directory of a full installation with CUDA. The recipes verify its native files, models and runtimes. The Aegisub recipe downloads the upstream build.
+
+Set `$work` to an empty directory outside the repository, `$bin` to the Cargo directory containing the two compiled executables and `$signingKey` to your Ed25519 private key in PKCS#8 DER format. Set `$version` to the release version and `$releaseUrl` to the GitHub Releases download URL for its tag.
 
 ```powershell
-.\Install.cmd --compute cpu
+python package_aegisub.py "$work/host"
+python integrations/muxing/package.py "$work/mux.json" --installed $resources
+python runtime_recipe.py "$work/timing.json" --installed $resources
+python native_recipe.py "$work/recipe.json" --version $version --release-url $releaseUrl --resource-root $resources --components "$work/host/host.json" "$work/mux.json" "$work/timing.json"
+& "$bin/hephaestus-pack.exe" "$bin/hephaestus.exe" "$work/recipe.json" $signingKey "$work/release"
 ```
 
-Use `--home` to choose a different location for the environment. Keep the same path for subsequent installations to reuse it; a different path creates a separate installation:
+Attach every file in `$work/release` to the release for that tag. The executable carries the signed manifest and a BLAKE3 digest for each installed file.
 
-```powershell
-.\Install.cmd --home "D:\Fansub Automatons"
-```
-
-## Using the tools in Aegisub
-
-The **Hephaestus Fansubber** menu provides access to the tools and their settings:
-
-| Menu | Purpose |
-| --- | --- |
-| Automatons | Open Auto Drawing, Auto Mask, Auto Motion, Auto Timing or Auto Blur. |
-| Install | Install or repair the backend, media tools and Auto Mask models. |
-| Check | Check component status. **Details** shows diagnostic information. |
-| Configure | Choose the installation folder and select CPU or CUDA. |
-
-Auto Mask downloads its models during installation. Vocal separation models are downloaded the first time each profile is used.
-
-The Install menu keeps downloaded release packages in the user's installation folder. A package extracted manually can be removed after installation. The tools run from the installed environment.
-
-## Updates and recovery
-
-To update, open **Hephaestus Fansubber → Install → All automatons**, or run `Install.cmd` from the folder containing the new version. The installer reuses compatible components, checks the environment and activates the changes once verification is complete.
-
-Hephaestus replaces the previous Auto macros. Recognized shortcuts are migrated, and replaced files are backed up to `Aegisub Maintenance\Fansub Automatons` in the Documents folder. Previous Python environments are kept.
-
-If installation is interrupted, run `Install.cmd` again. The installer recovers pending activations before continuing. To check an existing installation, open **Hephaestus Fansubber → Check → All automatons**.
+The FFmpeg sources and build recipes for the bundled binaries are available from [FFmpeg](https://github.com/FFmpeg/FFmpeg/tree/8dca1586f468bfcbb78ae3ed618af1361d9f140a) and [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/5031c6f1082414e53688d39e521849905071070d).
 
 ## License
 
-The backend is distributed under the [MIT license](LICENSE). Lua dependencies retain their [original licenses](LICENSES/); the FFmpeg license is installed alongside its executables.
+Copyright © 2026 Kiterow. [MIT license](LICENSE).
+
+This software is based in part on the work of the Independent JPEG Group. The installer places third-party notices in the `licenses` directory of the active release.

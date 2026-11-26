@@ -1,0 +1,583 @@
+pub mod contours;
+use image::RgbaImage;
+use resvg::{tiny_skia, usvg};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+};
+
+mod options;
+mod preview;
+mod raster;
+mod ui;
+
+const MAX_BYTES: usize = 100_000_000;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    source: PathBuf,
+    #[serde(default)]
+    sequence: Vec<PathBuf>,
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default = "default_precision")]
+    color_precision: i32,
+    #[serde(default = "default_speckle")]
+    filter_speckle: usize,
+    #[serde(default = "default_corner")]
+    corner: i32,
+    #[serde(default = "default_length")]
+    simplify: f64,
+    #[serde(default)]
+    pixel: bool,
+    #[serde(default)]
+    advanced: bool,
+    #[serde(default)]
+    options: options::Options,
+    active_position: Option<[f64; 2]>,
+    style_color: Option<u32>,
+    #[serde(default)]
+    ffmpeg: Option<PathBuf>,
+}
+
+fn default_precision() -> i32 {
+    5
+}
+fn default_corner() -> i32 {
+    60
+}
+fn default_length() -> f64 {
+    5.0
+}
+fn default_speckle() -> usize {
+    4
+}
+
+#[derive(Serialize)]
+struct ResultLines {
+    #[serde(skip)]
+    offset: [u32; 2],
+    width: u32,
+    height: u32,
+    lines: Vec<String>,
+    nodes: usize,
+    bytes: usize,
+}
+
+struct Source {
+    image: RgbaImage,
+    tree: Option<usvg::Tree>,
+    opaque_raster: bool,
+}
+
+fn dimensions(w: u32, h: u32, max_pixels: u64) -> Result<(), String> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
+        return Err("The image exceeds the drawing canvas limit.".into());
+    }
+    Ok(())
+}
+
+impl Source {
+    fn open(request: &Request) -> Result<Self, String> {
+        request.options.validate()?;
+        if !request.x.is_finite()
+            || !request.y.is_finite()
+            || !(1..=8).contains(&request.color_precision)
+            || !(0..=180).contains(&request.corner)
+            || !(1.0..=30.0).contains(&request.simplify)
+            || request.filter_speckle > 128
+        {
+            return Err("Invalid position, color precision or speckle threshold.".into());
+        }
+        if request
+            .source
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+        {
+            let mut options = usvg::Options::default();
+            options.fontdb_mut().load_system_fonts();
+            let data = fs::read(&request.source).map_err(|e| e.to_string())?;
+            let tree = usvg::Tree::from_data(&data, &options).map_err(|e| e.to_string())?;
+            let size = tree.size().to_int_size();
+            dimensions(size.width(), size.height(), request.options.max_pixels)?;
+            let mut canvas = tiny_skia::Pixmap::new(size.width(), size.height())
+                .ok_or("Could not allocate SVG canvas.")?;
+            resvg::render(
+                &tree,
+                tiny_skia::Transform::identity(),
+                &mut canvas.as_mut(),
+            );
+            let image = RgbaImage::from_fn(size.width(), size.height(), |x, y| {
+                let p = canvas.pixels()[(y * size.width() + x) as usize].demultiply();
+                image::Rgba([p.red(), p.green(), p.blue(), p.alpha()])
+            });
+            Ok(Self {
+                image,
+                tree: Some(tree),
+                opaque_raster: false,
+            })
+        } else {
+            let image = raster::open(&request.source, request.options.max_pixels)?;
+            let opaque_raster = image.pixels().all(|p| p[3] == 255);
+            Ok(Self {
+                image,
+                tree: None,
+                opaque_raster,
+            })
+        }
+    }
+
+    fn trace(&self, request: &Request) -> Result<ResultLines, String> {
+        dimensions(
+            self.image.width(),
+            self.image.height(),
+            request.options.max_pixels,
+        )?;
+        if request.advanced {
+            options::trace(self, request, &request.options)
+        } else {
+            self.trace_basic(request)
+        }
+    }
+
+    fn trace_basic(&self, request: &Request) -> Result<ResultLines, String> {
+        let mut result = ResultLines {
+            offset: [0; 2],
+            width: self.image.width(),
+            height: self.image.height(),
+            lines: Vec::new(),
+            nodes: 0,
+            bytes: 0,
+        };
+        if !request.pixel {
+            if let Some(tree) = &self.tree {
+                if vector(tree.root(), request, &mut result)? {
+                    return Ok(result);
+                }
+                result.lines.clear();
+                result.nodes = 0;
+                result.bytes = 0;
+            } else if self.opaque_raster {
+                let img = vtracer::ColorImage {
+                    pixels: self.image.as_raw().clone(),
+                    width: self.image.width() as usize,
+                    height: self.image.height() as usize,
+                };
+                let config = vtracer::Config {
+                    filter_speckle: request.filter_speckle,
+                    color_precision: request.color_precision,
+                    layer_difference: if request.advanced
+                        && request.options.trace_profile == "quality"
+                    {
+                        16
+                    } else {
+                        24
+                    },
+                    corner_threshold: request.corner,
+                    length_threshold: request.simplify,
+                    max_iterations: if request.advanced
+                        && request.options.trace_profile == "quality"
+                    {
+                        10
+                    } else {
+                        8
+                    },
+                    path_precision: Some(3),
+                    ..Default::default()
+                };
+                let svg = vtracer::convert(img, config)?.to_string();
+                let tree = usvg::Tree::from_str(&svg, &usvg::Options::default())
+                    .map_err(|e| e.to_string())?;
+                if !vector(tree.root(), request, &mut result)? {
+                    return Err("Unsupported VTracer geometry.".into());
+                }
+                return Ok(result);
+            }
+        }
+        pixel_lines(&self.image, request.x, request.y)
+    }
+}
+
+pub fn pixels_to_ass(image: RgbaImage, x: f64, y: f64) -> Result<Vec<String>, String> {
+    dimensions(image.width(), image.height(), 40_000_000)?;
+    Ok(pixel_lines(&image, x, y)?.lines)
+}
+
+fn pixel_lines(image: &RgbaImage, x: f64, y: f64) -> Result<ResultLines, String> {
+    dimensions(image.width(), image.height(), 250_000_000)?;
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Invalid drawing position.".into());
+    }
+    let mut result = ResultLines {
+        offset: [0; 2],
+        width: image.width(),
+        height: image.height(),
+        lines: Vec::new(),
+        nodes: 0,
+        bytes: 0,
+    };
+    let mut colors: BTreeMap<[u8; 4], String> = BTreeMap::new();
+    let mut geometry_bytes = 0;
+    let mut open = BTreeMap::new();
+    for y in 0..=image.height() {
+        let mut next = BTreeMap::new();
+        let mut x = 0;
+        while y < image.height() && x < image.width() {
+            let color = image[(x, y)].0;
+            let start = x;
+            x += 1;
+            while x < image.width() && image[(x, y)].0 == color {
+                x += 1;
+            }
+            if color[3] == 0 {
+                continue;
+            }
+            let run = (color, start, x);
+            next.insert(run, open.remove(&run).unwrap_or(y));
+        }
+        for ((color, start, x), top) in open {
+            let shape = colors.entry(color).or_default();
+            let before = shape.len();
+            write!(
+                shape,
+                "m {} {} l {} {} {} {} {} {} ",
+                start * 8,
+                top * 8,
+                x * 8,
+                top * 8,
+                x * 8,
+                y * 8,
+                start * 8,
+                y * 8
+            )
+            .unwrap();
+            result.nodes += 4;
+            geometry_bytes += shape.len() - before;
+            if geometry_bytes > MAX_BYTES {
+                return Err("Drawing exceeds the ASS output limit.".into());
+            }
+        }
+        open = next;
+    }
+    for (color, shape) in colors {
+        result.emit(x, y, color, &shape)?;
+    }
+    Ok(result)
+}
+
+impl ResultLines {
+    fn emit(&mut self, x: f64, y: f64, rgba: [u8; 4], path: &str) -> Result<(), String> {
+        let [r, g, b, a] = rgba;
+        let text = format!(
+            r"{{\an7\pos({},{})\fscx100\fscy100\frz0\bord0\shad0\1c&H{b:02X}{g:02X}{r:02X}&\1a&H{:02X}&\p4}}{}{{\p0}}",
+            x,
+            y,
+            255 - a,
+            path.trim_end()
+        );
+        self.bytes += text.len();
+        if self.bytes > MAX_BYTES || self.lines.len() >= 500_000 {
+            return Err("Drawing exceeds the ASS output limit.".into());
+        }
+        self.lines.push(text);
+        Ok(())
+    }
+}
+
+fn draw_cubic(
+    shape: &mut String,
+    points: [tiny_skia::Point; 4],
+    limit: f32,
+    depth: u8,
+    coord: &impl Fn(tiny_skia::Point) -> String,
+) -> usize {
+    let [p, a, b, q] = points;
+    let direction = |p: tiny_skia::Point, q: tiny_skia::Point| (q.x - p.x, q.y - p.y);
+    let turn = |(x, y): (f32, f32), (u, v): (f32, f32)| {
+        (x * v - y * u).atan2(x * u + y * v).abs().to_degrees()
+    };
+    let first = direction(p, a);
+    let mid = direction(a, b);
+    let last = direction(b, q);
+    if depth < 9
+        && limit < 180.
+        && turn(first, mid).max(turn(mid, last)).max(turn(first, last)) > limit
+    {
+        let half = |p: tiny_skia::Point, q: tiny_skia::Point| {
+            tiny_skia::Point::from_xy((p.x + q.x) * 0.5, (p.y + q.y) * 0.5)
+        };
+        let ab = half(a, b);
+        let pa = half(p, a);
+        let bq = half(b, q);
+        let left = half(pa, ab);
+        let right = half(ab, bq);
+        let middle = half(left, right);
+        return draw_cubic(shape, [p, pa, left, middle], limit, depth + 1, coord)
+            + draw_cubic(shape, [middle, right, bq, q], limit, depth + 1, coord);
+    }
+    write!(shape, "b {} {} {} ", coord(a), coord(b), coord(q)).unwrap();
+    3
+}
+
+fn vector(
+    group: &usvg::Group,
+    request: &Request,
+    result: &mut ResultLines,
+) -> Result<bool, String> {
+    if group.opacity().get() != 1.0
+        || group.clip_path().is_some()
+        || group.mask().is_some()
+        || !group.filters().is_empty()
+        || group.blend_mode() != usvg::BlendMode::Normal
+    {
+        return Ok(false);
+    }
+    for node in group.children() {
+        match node {
+            usvg::Node::Group(child) => {
+                if !vector(child, request, result)? {
+                    return Ok(false);
+                }
+            }
+            usvg::Node::Path(path) => {
+                if !path.is_visible() {
+                    continue;
+                }
+                if path.stroke().is_some() {
+                    return Ok(false);
+                }
+                let Some(fill) = path.fill() else {
+                    continue;
+                };
+                let usvg::Paint::Color(col) = fill.paint() else {
+                    return Ok(false);
+                };
+                if fill.rule() != usvg::FillRule::NonZero {
+                    return Ok(false);
+                }
+                let transform = path.abs_transform();
+                let arc_limit = if request.advanced
+                    && request
+                        .source
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+                {
+                    request.options.svg_arc_degrees as f32
+                } else {
+                    180.
+                };
+                let coord = |mut p: tiny_skia::Point| {
+                    transform.map_point(&mut p);
+                    let decimal = if request.advanced { 1e6 } else { 1000. };
+                    let scale = |v: f32| (f64::from(v) * 8. * decimal).round() / decimal;
+                    format!("{} {}", scale(p.x), scale(p.y))
+                };
+                let mut shape = String::new();
+                let mut prev = tiny_skia::Point::from_xy(0., 0.);
+                let mut origin = prev;
+                for segment in path.data().segments() {
+                    use tiny_skia::PathSegment::*;
+                    match segment {
+                        MoveTo(p) => {
+                            write!(shape, "m {} ", coord(p)).unwrap();
+                            prev = p;
+                            origin = p;
+                            result.nodes += 1;
+                        }
+                        LineTo(p) => {
+                            write!(shape, "l {} ", coord(p)).unwrap();
+                            prev = p;
+                            result.nodes += 1;
+                        }
+                        QuadTo(q, p) => {
+                            let a = tiny_skia::Point::from_xy(
+                                (prev.x + 2. * q.x) / 3.,
+                                (prev.y + 2. * q.y) / 3.,
+                            );
+                            let b = tiny_skia::Point::from_xy(
+                                (p.x + 2. * q.x) / 3.,
+                                (p.y + 2. * q.y) / 3.,
+                            );
+                            result.nodes +=
+                                draw_cubic(&mut shape, [prev, a, b, p], arc_limit, 0, &coord);
+                            prev = p;
+                        }
+                        CubicTo(a, b, p) => {
+                            let between =
+                                |x: f32, from: f32, to: f32| x >= from.min(to) && x <= from.max(to);
+                            let straight = (prev.x == a.x
+                                && a.x == b.x
+                                && b.x == p.x
+                                && between(a.y, prev.y, p.y)
+                                && between(b.y, a.y, p.y))
+                                || (prev.y == a.y
+                                    && a.y == b.y
+                                    && b.y == p.y
+                                    && between(a.x, prev.x, p.x)
+                                    && between(b.x, a.x, p.x));
+                            if straight {
+                                write!(shape, "l {} ", coord(p)).unwrap();
+                                result.nodes += 1;
+                            } else {
+                                result.nodes +=
+                                    draw_cubic(&mut shape, [prev, a, b, p], arc_limit, 0, &coord);
+                            }
+                            prev = p;
+                        }
+                        Close => {
+                            if prev != origin {
+                                write!(shape, "l {} ", coord(origin)).unwrap();
+                                result.nodes += 1;
+                            }
+                            prev = origin;
+                        }
+                    }
+                }
+                result.emit(
+                    request.x,
+                    request.y,
+                    [
+                        col.red,
+                        col.green,
+                        col.blue,
+                        (fill.opacity().get() * 255.).round() as u8,
+                    ],
+                    &shape,
+                )?;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+impl Request {
+    fn position(&self) -> (f64, f64) {
+        if !self.advanced {
+            return (self.x, self.y);
+        }
+        match self.options.position.as_str() {
+            "Active pos" => self
+                .active_position
+                .map(|[x, y]| (x, y))
+                .unwrap_or((self.x, self.y)),
+            "Manual" => (self.options.x, self.options.y),
+            _ => (0., 0.),
+        }
+    }
+    fn converted(
+        &self,
+        first: &mut ResultLines,
+        current: impl Fn() -> bool,
+    ) -> Result<serde_json::Value, String> {
+        let mut response = if self.sequence.is_empty() {
+            serde_json::to_value(first).map_err(|e| e.to_string())?
+        } else {
+            let mut lines = first.lines.len();
+            let mut frames = vec![Vec::new()];
+            let mut bytes = first.bytes;
+            let mut request = self.clone();
+            request.sequence.clear();
+            for path in &self.sequence {
+                if !current() {
+                    return Err("Conversion cancelled.".into());
+                }
+                request.source = path.clone();
+                let result = Source::open(&request)?.trace(&request)?;
+                bytes += result.bytes;
+                lines += result.lines.len();
+                if lines > 500_000 {
+                    return Err("Sequence exceeds 500,000 ASS lines.".into());
+                }
+                if bytes > MAX_BYTES {
+                    return Err("Sequence exceeds 100 million bytes of ASS output.".into());
+                }
+                frames.push(result.lines);
+            }
+            frames[0] = std::mem::take(&mut first.lines);
+            serde_json::json!({"frames":frames,"bytes":bytes})
+        };
+        if self.advanced {
+            response["options"] = serde_json::json!(self.options);
+        }
+        response["settings"] = serde_json::json!({"advanced":self.advanced,"pixel":self.pixel,"color_precision":self.color_precision,"filter_speckle":self.filter_speckle,"corner":self.corner,"simplify":self.simplify});
+        Ok(response)
+    }
+}
+
+pub fn run(args: &[OsString]) -> Result<(), String> {
+    let usage = "hephaestus drawing --request INPUT --output OUTPUT\nFields: source, sequence (additional ordered images), x, y, pixel, color_precision, filter_speckle, corner, simplify.";
+    match args {
+        [help] if help == "--help" => {
+            println!("{usage}");
+            Ok(())
+        }
+        [req, path, out, destination] if req == "--request" && out == "--output" => {
+            let path = Path::new(path);
+            let mut request: Request =
+                serde_json::from_reader(File::open(path).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            if let Some(parent) = path.parent() {
+                request.source = parent.join(request.source);
+                for path in &mut request.sequence {
+                    *path = parent.join(&*path);
+                }
+            }
+            let mut first = Source::open(&request)?.trace(&request)?;
+            let result = request.converted(&mut first, || true)?;
+            let destination = Path::new(destination);
+            let parent = destination
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+            serde_json::to_writer(file.as_file_mut(), &result).map_err(|e| e.to_string())?;
+            file.as_file_mut().sync_all().map_err(|e| e.to_string())?;
+            file.persist(destination)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        [flag, pipe] if flag == "--session" => {
+            let name = pipe
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\.\pipe\hephaestus-"));
+            if !name.is_some_and(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())) {
+                return Err("Invalid drawing session.".into());
+            }
+            let mut stream = File::options()
+                .read(true)
+                .write(true)
+                .open(pipe)
+                .map_err(|e| e.to_string())?;
+            let result = (|| {
+                let mut buf = Vec::new();
+                BufReader::new(&stream)
+                    .take(1_048_577)
+                    .read_until(b'\n', &mut buf)
+                    .map_err(|e| e.to_string())?;
+                if buf.len() > 1_048_576 {
+                    return Err("Drawing request is too large.".into());
+                }
+                let request: Request = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+                ui::edit(request)
+            })();
+            let text = match &result {
+                Ok(value) => value.to_string(),
+                Err(reason) => reason.clone(),
+            };
+            stream
+                .write_all(text.as_bytes())
+                .map_err(|e| e.to_string())?;
+            result.map(|_| ())
+        }
+        _ => Err(usage.into()),
+    }
+}

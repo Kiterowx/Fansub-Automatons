@@ -1,5 +1,5 @@
 local Core, depctrl = (function()
-local moduleVersion = "2.0.0"
+local moduleVersion = "2.0.3"
 local Core = { VERSION = moduleVersion, version = moduleVersion }
 local maximumRoundDecimals = 12
 
@@ -801,10 +801,12 @@ local function analyzeText(text)
             drawingParts[#drawingParts + 1] = section.text
         end
     end
+    local visible = table.concat(visibleParts)
     return {
         sections = sections,
         plain = normalizeVisible(table.concat(plainParts)),
-        visible = normalizeVisible(table.concat(visibleParts)),
+        visible = normalizeVisible(visible),
+        visible_raw = visible,
         drawing = table.concat(drawingParts, " "),
         has_drawing = hasDrawing,
     }
@@ -958,13 +960,16 @@ local function insertLines(subtitles, operations)
     table.sort(order, function(left, right) return left > right end)
     for _, index in ipairs(order) do
         local records = grouped[index]
-        for last = #records, 1, -insertChunkSize do
+        local append = index == #subtitles + 1
+        for i = 1, #records, insertChunkSize do
             checkCancelled()
+            local first = append and i or math.max(1, #records - i - insertChunkSize + 2)
+            local last = append and math.min(i + insertChunkSize - 1, #records) or #records - i + 1
             local arguments = {}
-            for offset = math.max(1, last - insertChunkSize + 1), last do
+            for offset = first, last do
                 arguments[#arguments + 1] = records[offset].line
             end
-            subtitles.insert(index, unpack(arguments))
+            subtitles.insert(append and #subtitles + 1 or index, unpack(arguments))
         end
     end
     table.sort(order)
@@ -996,16 +1001,156 @@ local function restore(subtitles, state)
     return true
 end
 
+local function journaledCall(subtitles, callback)
+    if type(subtitles) ~= "userdata" then return nil end
+    local okMeta, mt = pcall(getmetatable, subtitles)
+    if not okMeta or type(mt) ~= "table" or type(mt.__index) ~= "function" or type(mt.__newindex) ~= "function" then
+        return nil
+    end
+    local origIndex, origNewIndex = mt.__index, mt.__newindex
+    local rawInsert = origIndex(subtitles, "insert")
+    local rawDelete = origIndex(subtitles, "delete")
+    local rawDeleteRange = origIndex(subtitles, "deleterange")
+    local rawAppend = origIndex(subtitles, "append")
+    if type(rawInsert) ~= "function" or type(rawDelete) ~= "function"
+        or type(rawAppend) ~= "function" or type(rawDeleteRange) ~= "function" then
+        return nil
+    end
+
+    local journal = {}
+    local function remember(fn)
+        journal[#journal + 1] = fn
+    end
+
+    local function appended(...)
+        for i = 1, select("#", ...) do
+            local line = select(i, ...)
+            local last = #subtitles
+            local at = last + 1
+            if type(line) == "table" and type(line.class) == "string" then
+                for pos = last, 1, -1 do
+                    if origIndex(subtitles, pos).class == line.class:lower() then
+                        at = pos + 1
+                        break
+                    end
+                end
+            end
+            rawAppend(line)
+            remember(function() rawDelete(at) end)
+        end
+    end
+
+    local function restoreAt(at, ...)
+        if at ~= #subtitles + 1 then return rawInsert(at, ...) end
+        for i = 1, select("#", ...) do
+            local line = select(i, ...)
+            rawAppend(line)
+        end
+    end
+
+    local function inserted(at, ...)
+        local before = #subtitles
+        local success, err = pcall(rawInsert, at, ...)
+        local count = #subtitles - before
+        if count > 0 then
+            remember(function() rawDeleteRange(at, at + count - 1) end)
+        elseif not success and at == before + 1 then
+            return appended(...)
+        end
+        if not success then error(err, 0) end
+    end
+
+    local function deleted(...)
+        local args = {...}
+        local indices = select("#", ...) == 1 and type(args[1]) == "table" and args[1] or args
+        local ordered, seen, entries = {}, {}, {}
+        for _, index in pairs(indices) do
+            if type(index) == "number" and index % 1 == 0 and index >= 1
+                and index <= #subtitles and not seen[index] then
+                ordered[#ordered + 1], seen[index] = index, true
+            end
+        end
+        table.sort(ordered)
+        for k, index in ipairs(ordered) do entries[k] = origIndex(subtitles, index) end
+        local before = #subtitles
+        rawDelete(...)
+        local count = before - #subtitles
+        if count > 0 then
+            remember(function()
+                for k = 1, count do restoreAt(ordered[k], entries[k]) end
+            end)
+        end
+    end
+
+    local function deletedRange(first, last)
+        local lines = {}
+        local at = math.max(1, first)
+        for i = at, math.min(last, #subtitles) do lines[#lines + 1] = origIndex(subtitles, i) end
+        rawDeleteRange(first, last)
+        if #lines > 0 then
+            remember(function()
+                for offset = 1, #lines, insertChunkSize do
+                    restoreAt(at + offset - 1, unpack(lines, offset, math.min(offset + insertChunkSize - 1, #lines)))
+                end
+            end)
+        end
+    end
+
+    local methods = {insert = inserted, append = appended, delete = deleted, deleterange = deletedRange}
+    mt.__index = function(target, key)
+        local method = methods[key]
+        if method and rawequal(target, subtitles) then
+            return function(first, ...)
+                if rawequal(first, subtitles) then return method(...) end
+                return method(first, ...)
+            end
+        end
+        return origIndex(target, key)
+    end
+
+    mt.__newindex = function(target, key, value)
+        if rawequal(target, subtitles) and type(key) == "number" and key % 1 == 0 then
+            if key == 0 then return appended(value) end
+            if key < 0 then return inserted(-key, value) end
+            if key <= #subtitles then
+                local old = origIndex(subtitles, key)
+                local before = #subtitles
+                origNewIndex(target, key, value)
+                if #subtitles < before then
+                    remember(function() restoreAt(key, old) end)
+                elseif value ~= nil then
+                    remember(function() origNewIndex(subtitles, key, old) end)
+                end
+                return
+            end
+        end
+        return origNewIndex(target, key, value)
+    end
+
+    local function pack(...) return {n = select("#", ...), ...} end
+    local packed = pack(pcall(callback))
+    mt.__index, mt.__newindex = origIndex, origNewIndex
+    if not packed[1] then
+        for step = #journal, 1, -1 do journal[step]() end
+    end
+    return packed
+end
+
 local function transaction(subtitles, undoName, callback)
     if type(undoName) == "function" then callback, undoName = undoName, callback end
     assert(type(callback) == "function", "transaction callback required")
-    local state = snapshot(subtitles)
     local function pack(...)
         return { n = select("#", ...), ... }
     end
-    local packed = pack(pcall(callback))
-    if not packed[1] then
-        pcall(restore, subtitles, state)
+    local packed = journaledCall(subtitles, callback)
+    if not packed then
+        local state = snapshot(subtitles)
+        packed = pack(pcall(callback))
+        if not packed[1] then
+            restore(subtitles, state)
+            error(packed[2], 0)
+        end
+    elseif not packed[1] then
         error(packed[2], 0)
     end
     if aegisub and type(aegisub.set_undo_point) == "function" and trim(undoName) ~= "" then

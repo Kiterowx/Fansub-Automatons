@@ -1,0 +1,6 @@
+mpv bcde6b93cca4d128d84e1a60d1a6db2cd81c889e
+https://github.com/mpv-player/mpv/tree/bcde6b93cca4d128d84e1a60d1a6db2cd81c889e
+Windows build and toolchain
+https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261111
+FFmpeg cd4e96eb3
+https://github.com/FFmpeg/FFmpeg/tree/cd4e96eb3

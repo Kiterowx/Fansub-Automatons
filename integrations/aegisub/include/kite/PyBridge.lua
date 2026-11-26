@@ -1,7 +1,7 @@
 local DependencyControl = require("l0.DependencyControl")
 local depctrl = DependencyControl({
     name = "kite.PyBridge",
-    version = "2.0.1",
+    version = "2.0.4",
     description = "Shared process, filesystem and project-media utilities for Kite macros",
     author = "Kiterow",
     url = "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
@@ -15,7 +15,7 @@ local depctrl = DependencyControl({
 depctrl:requireModules()
 
 local PyBridge = (function()
-local moduleVersion = "2.0.1"
+local moduleVersion = "2.0.4"
 local PyBridge = { VERSION = moduleVersion, version = moduleVersion }
 local unpack = table.unpack or unpack
 
@@ -624,6 +624,7 @@ local function buildProcessScript(commandSpec, paths)
     for _, value in ipairs(commandSpec.args or {}) do arguments[#arguments + 1] = quoteProcessArgument(value) end
     local variables = {
         executable = powerShellLiteral(commandSpec.executable),
+        cooperative = commandSpec.cooperativeCancel and "$true" or "$false",
         arguments = powerShellLiteral(table.concat(arguments, " ")),
         cancel = powerShellLiteral(paths.cancel), stdout = powerShellLiteral(paths.stdout),
         stderr = powerShellLiteral(paths.stderr), exit = powerShellLiteral(paths.exit),
@@ -644,6 +645,7 @@ try {
   $startInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
   $startInfo.RedirectStandardOutput = $true
   $startInfo.RedirectStandardError = $true
+  if (@{cooperative}) { $startInfo.EnvironmentVariables['KITE_PROCESS_CANCEL'] = @{cancel} }
   $process = New-Object System.Diagnostics.Process
   $process.StartInfo = $startInfo
   if (-not $process.Start()) { throw 'The process could not be started.' }
@@ -652,14 +654,16 @@ try {
   while (-not $process.HasExited) {
     if (Test-Path -LiteralPath @{cancel}) {
       $cancelled = $true
-      try { $process.Kill() } catch {}
-      break
+      if (-not @{cooperative}) {
+        try { $process.Kill() } catch {}
+        break
+      }
     }
     Start-Sleep -Milliseconds @{poll}
   }
   $process.WaitForExit()
-  $stdout = $stdoutTask.Result
-  $stderr = $stderrTask.Result
+  if (-not $cancelled -or $stdoutTask.Wait(500)) { $stdout = $stdoutTask.Result }
+  if (-not $cancelled -or $stderrTask.Wait(500)) { $stderr = $stderrTask.Result }
   $exitCode = if ($cancelled) { @{cancelledCode} } else { $process.ExitCode }
 } catch {
   $stderr = ($stderr + "`r`n" + $_.Exception.ToString()).Trim()
@@ -783,7 +787,6 @@ end
 
 local Core = assert(safeRequire("kite.Core"), "kite.Core is required")
 local LineOps = assert(safeRequire("kite.Core"), "kite.Core is required").LineOps
-local MILLISECOND = 1
 local pngSignature = "\137PNG\r\n\26\n"
 local pngMinimumSize = 33
 local pngHeaderSize = 13
@@ -851,10 +854,8 @@ end
 local function exclusiveEndFrame(startTime, endTime)
     startTime, endTime = finiteNumber(startTime), finiteNumber(endTime)
     if not startTime or not endTime or endTime <= startTime then return nil end
-    local first = frameFromMs(startTime)
-    local lastInclusive = frameFromMs(math.max(startTime, endTime - MILLISECOND))
-    if not first or not lastInclusive then return nil end
-    return math.max(first + 1, lastInclusive + 1)
+    local first, last = frameFromMs(startTime), frameFromMs(endTime)
+    if first and last and last > first then return last end
 end
 
 local function selectionWindow(subtitles, selection, options)

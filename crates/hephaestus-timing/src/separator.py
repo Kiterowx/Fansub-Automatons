@@ -1,0 +1,412 @@
+import logging
+import os
+from pathlib import Path
+import sys
+import time
+
+MODELS = {
+    'quality': ('bs-roformer.ckpt', 'model_bs_roformer_ep_317_sdr_12.9755.ckpt'),
+    'fast': ('mdx-net.onnx', 'UVR-MDX-NET-Inst_HQ_5.onnx'),
+}
+CHUNK_SECONDS = 600
+OVERLAP_SECONDS = 4
+GUARD_SECONDS = 1
+
+
+def _adaptive_mdx_batch(torch, active: str) -> int:
+    if active != 'cuda':
+        return 1
+    try:
+        vram, _ = torch.cuda.mem_get_info(0)
+        if vram >= 11 * 1024 ** 3:
+            return 4
+        if vram >= 6 * 1024 ** 3:
+            return 2
+    except Exception:
+        pass
+    return 1
+
+
+def _cuda_fallback(error, loading=False):
+    if isinstance(error, SystemExit):
+        error = error.__context__
+    message = str(error).lower()
+    if getattr(error, 'winerror', None) == 1455 or 'error 1455' in message or 'paging file' in message:
+        return False
+    if any(code in message for code in (
+        'cuda out of memory', 'cuda error: out of memory', 'cuda failure 2: out of memory',
+        'cudaerrormemoryallocation', 'cudnn_status_alloc_failed', 'cublas_status_alloc_failed',
+    )):
+        return True
+    if 'bfcarena' in message and 'failed to allocate memory' in message:
+        return True
+    return loading and (any(code in message for code in (
+        'cuda driver version is insufficient', 'cuda driver initialization failed',
+        'no cuda-capable device is detected', 'failed to create cudaexecutionprovider',
+        'cuda error: no kernel image is available',
+    )) or ('onnxruntime_providers_cuda' in message and 'failed to load' in message))
+
+
+def _run_chunk(separator, chunk: Path, separated: Path, frames: int, sr: int):
+    import numpy as np
+    import soundfile as sf
+
+    separated.unlink(missing_ok=True)
+    if hasattr(separator, '_separate_file'):
+        separator._separate_file(str(chunk), {'Vocals': 'vocals'})
+    else:
+        separator.separate(str(chunk), custom_output_names={'Vocals': 'vocals'})
+    if not separated.is_file():
+        raise RuntimeError('The separator did not produce the requested vocals WAV.')
+    with sf.SoundFile(separated) as vocals:
+        if vocals.samplerate != sr or vocals.channels != 2:
+            raise RuntimeError('Separated vocals do not preserve the input format.')
+        data = vocals.read(dtype='float32', always_2d=True)
+    if len(data) > frames:
+        data = data[:frames]
+    elif len(data) < frames:
+        pad = np.zeros((frames - len(data), 2), dtype=np.float32)
+        data = np.vstack((data, pad))
+    return data
+
+
+def isolate(audio, folder, profile, model_dir, device, model_name):
+    import numpy as np
+    import soundfile as sf
+    import torch
+    from audio_separator.separator import Separator
+    requested = device
+    active = 'cpu'
+    if requested in ('cuda', 'auto') and torch.cuda.is_available():
+        try:
+            torch.ones(1, device='cuda').item()
+            active = 'cuda'
+        except (RuntimeError, OSError):
+            if requested == 'cuda':
+                raise
+    if requested == 'cuda' and active != 'cuda':
+        raise RuntimeError('CUDA is unavailable for the selected separator.')
+    providers = ['CPUExecutionProvider']
+    if profile == 'fast' and active == 'cuda':
+        import onnxruntime as ort
+        if hasattr(ort, 'preload_dlls'):
+            ort.preload_dlls()
+        if 'CUDAExecutionProvider' in ort.get_available_providers():
+            providers.insert(0, 'CUDAExecutionProvider')
+    if profile == 'fast' and requested == 'cuda' and 'CUDAExecutionProvider' not in providers:
+        raise RuntimeError('MDX-Net requires ONNX Runtime CUDA for the selected device.')
+    if profile == 'fast' and 'CUDAExecutionProvider' not in providers:
+        active = 'cpu'
+
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+
+    chunk_dir = folder / 'separation'
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    mdx_batch = _adaptive_mdx_batch(torch, active)
+
+    class InstalledSeparator(Separator):
+        def download_model_files(self, filename):
+            config = str((model_dir / filename).with_suffix('.yaml').absolute()) if profile == 'quality' else None
+            name = 'BS-RoFormer' if config else 'MDX-Net'
+            self.model_friendly_name = name
+            self.model_is_uvr_vip = False
+            return filename, 'MDXC' if config else 'MDX', name, str(model_dir / filename), config
+
+        def load_model_data_using_hash(self, model_path):
+            return {'compensate': 1.01, 'mdx_dim_f_set': 2560, 'mdx_dim_t_set': 8,
+                    'mdx_n_fft_scale_set': 5120, 'primary_stem': 'Instrumental'}
+
+    def build_separator(target_device, target_providers):
+        sep = InstalledSeparator(
+            log_level=logging.ERROR,
+            model_file_dir=str(model_dir),
+            output_dir=str(chunk_dir),
+            output_format='WAV',
+            normalization_threshold=1.0,
+            amplification_threshold=0.0,
+            output_single_stem='Vocals',
+            sample_rate=44100,
+            use_soundfile=True,
+            use_autocast=(target_device == 'cuda' and profile == 'quality'),
+            mdx_params={
+                'hop_length': 1024,
+                'segment_size': 256,
+                'overlap': 0.25,
+                'batch_size': mdx_batch if target_device == 'cuda' else 1,
+                'enable_denoise': False,
+            },
+            mdxc_params={
+                'segment_size': 256,
+                'override_model_segment_size': False,
+                'overlap': 4,
+                'batch_size': 1,
+                'pitch_shift': 0,
+            },
+        )
+        sep.torch_device = torch.device(target_device)
+        sep.onnx_execution_provider = target_providers
+        return sep
+
+    loaded = time.perf_counter()
+    separator = build_separator(active, providers)
+
+    def switch_to_cpu():
+        import gc
+
+        nonlocal active, separator
+        separator = None
+        gc.collect()
+        torch.cuda.empty_cache()
+        active = 'cpu'
+        separator = build_separator(active, ['CPUExecutionProvider'])
+        separator.load_model(model_filename=model_name)
+
+    try:
+        separator.load_model(model_filename=model_name)
+        if profile == 'fast' and active == 'cuda':
+            cells = separator.model_instance.model_run.__closure__ or ()
+            session = next((cell.cell_contents for cell in cells if isinstance(cell.cell_contents, ort.InferenceSession)), None)
+            if session is None or 'CUDAExecutionProvider' not in session.get_providers():
+                raise RuntimeError('Failed to create CUDAExecutionProvider. Check the graphics driver and the installation path.')
+    except (Exception, SystemExit) as error:
+        if requested != 'auto' or active != 'cuda' or not _cuda_fallback(error, loading=True):
+            raise
+        separator = None
+    if separator is None:
+        switch_to_cpu()
+
+    def process_chunk(chunk, separated, frames, sr):
+        try:
+            return _run_chunk(separator, chunk, separated, frames, sr)
+        except (Exception, SystemExit) as error:
+            if requested != 'auto' or active != 'cuda' or not _cuda_fallback(error):
+                raise
+        switch_to_cpu()
+        return _run_chunk(separator, chunk, separated, frames, sr)
+
+    inference = time.perf_counter()
+    result = folder / 'vocals.flac'
+    with sf.SoundFile(audio) as source, sf.SoundFile(result, 'w', samplerate=44100, channels=2, subtype='PCM_24') as target:
+        sr = source.samplerate
+        total_frames = source.frames
+        audio_seconds = total_frames / sr
+        chunk_frames = CHUNK_SECONDS * sr
+        overlap_frames = OVERLAP_SECONDS * sr
+        guard_frames = GUARD_SECONDS * sr
+        blend_frames = overlap_frames - 2 * guard_frames
+        step_frames = chunk_frames - overlap_frames
+
+        if total_frames <= chunk_frames or blend_frames <= 0:
+            samples = source.read(dtype='float32', always_2d=True)
+            chunk = chunk_dir / 'input.flac'
+            separated = chunk_dir / 'vocals.wav'
+            sf.write(chunk, samples, sr, subtype='PCM_24')
+            n_frames = len(samples)
+            del samples
+            out = process_chunk(chunk, separated, n_frames, sr)
+            target.write(out)
+            chunk.unlink(missing_ok=True)
+            separated.unlink(missing_ok=True)
+        else:
+            alpha = (0.5 - 0.5 * np.cos(np.pi * np.linspace(0.0, 1.0, blend_frames, dtype=np.float32)))[:, None]
+            pending_tail = None
+            cursor = 0
+            while cursor < total_frames:
+                source.seek(cursor)
+                to_read = min(chunk_frames, total_frames - cursor)
+                if total_frames - (cursor + to_read) < overlap_frames + sr:
+                    to_read = total_frames - cursor
+                samples = source.read(to_read, dtype='float32', always_2d=True)
+                n_frames = len(samples)
+                chunk = chunk_dir / 'input.flac'
+                separated = chunk_dir / 'vocals.wav'
+                sf.write(chunk, samples, sr, subtype='PCM_24')
+                del samples
+                out = process_chunk(chunk, separated, n_frames, sr)
+                chunk.unlink(missing_ok=True)
+                separated.unlink(missing_ok=True)
+
+                is_last = (cursor + n_frames) >= total_frames
+                if pending_tail is None:
+                    if is_last:
+                        target.write(out)
+                    else:
+                        target.write(out[:-overlap_frames])
+                        pending_tail = out[-overlap_frames:].copy()
+                else:
+                    target.write(pending_tail[:guard_frames])
+                    prev_mid = pending_tail[guard_frames:guard_frames + blend_frames]
+                    curr_mid = out[guard_frames:guard_frames + blend_frames]
+                    target.write((1.0 - alpha) * prev_mid + alpha * curr_mid)
+                    target.write(out[guard_frames + blend_frames:overlap_frames])
+                    if is_last:
+                        target.write(out[overlap_frames:])
+                        pending_tail = None
+                    else:
+                        target.write(out[overlap_frames:-overlap_frames])
+                        pending_tail = out[-overlap_frames:].copy()
+                if is_last:
+                    break
+                cursor += step_frames
+
+    return result, {
+        'profile': profile,
+        'model': model_name,
+        'device': active,
+        'audio_seconds': audio_seconds,
+        'load_seconds': inference - loaded,
+        'inference_seconds': time.perf_counter() - inference,
+    }
+
+
+def native_path(value):
+    path = os.path.abspath(value)
+    if sys.platform != 'win32' or len(path) < 150:
+        return path
+    import _winapi
+
+    prefix = '\\\\?\\'
+    if path.startswith(prefix):
+        extended = path
+    elif path.startswith('\\\\'):
+        extended = prefix + 'UNC\\' + path[2:]
+    else:
+        extended = prefix + path
+    try:
+        short = _winapi.GetShortPathName(extended)
+    except (AttributeError, OSError):
+        return extended
+    return short if short.startswith(prefix) else extended
+
+
+def short_directory(parent, cleanup, handles, allowed):
+    import _winapi
+    import msvcrt
+    import tempfile
+
+    parent = Path(parent)
+    for old in parent.glob('hp-????????'):
+        marker = old / ('hephaestus-' + old.name + '.lock')
+        if old.is_symlink() or old.is_junction() or not old.is_dir():
+            continue
+        try:
+            if marker.is_symlink() or marker.is_junction() or marker.stat().st_size:
+                continue
+            claim = _winapi.CreateFile(str(marker), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0)
+            try:
+                files = [path for path in old.iterdir() if path != marker]
+                if any(path.name not in allowed or path.is_symlink() or path.is_junction() or not path.is_file() for path in files):
+                    continue
+                for path in files:
+                    path.unlink(missing_ok=True)
+            finally:
+                _winapi.CloseHandle(claim)
+            marker.unlink(missing_ok=True)
+            old.rmdir()
+        except OSError:
+            continue
+    path = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='hp-', dir=parent, ignore_cleanup_errors=True)))
+    marker = cleanup.enter_context((path / ('hephaestus-' + path.name + '.lock')).open('xb'))
+    handle = msvcrt.get_osfhandle(marker.fileno())
+    os.set_handle_inheritable(handle, True)
+    handles.append(handle)
+    return path
+
+
+def run_with_short_image(runtime, arguments, accelerator):
+    from contextlib import ExitStack
+    import shutil
+    import subprocess
+    import tempfile
+
+    base = Path(native_path(sys.base_prefix))
+    version = f'python{sys.version_info.major}{sys.version_info.minor}'
+    names = ('python.exe', 'python3.dll', version + '.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
+             'msvcp140.dll', 'msvcp140_1.dll', 'vcomp140.dll')
+    libraries = ('onnxruntime.dll', 'onnxruntime_providers_shared.dll', 'onnxruntime_providers_cuda.dll',
+                 'onnxruntime_pybind11_state.pyd')
+    allowed = set(names + libraries + (version + '._pth',))
+    handles = []
+    with ExitStack() as cleanup:
+        directory = short_directory(tempfile.gettempdir(), cleanup, handles, allowed)
+        for name in names:
+            source = base / name
+            if source.is_file():
+                target = Path(directory) / name
+                try:
+                    os.link(source, target)
+                except OSError:
+                    shutil.copyfile(source, target)
+        python = native_path(Path(directory) / 'python.exe')
+        if len(python) >= 240:
+            raise OSError('The Windows temporary directory path is too long for vocal separation.')
+        (Path(directory) / (version + '._pth')).write_text('\n'.join(sys.path) + '\n', encoding='utf-8')
+        binding = []
+        if accelerator:
+            capi = Path(native_path(accelerator / 'onnxruntime/capi'))
+            try:
+                links = Path(directory)
+                extension = links / 'onnxruntime_pybind11_state.pyd'
+                if len(str(extension.absolute())) >= 260:
+                    raise OSError('The ONNX Runtime extension path is too long.')
+                for name in libraries:
+                    try:
+                        os.link(capi / name, links / name)
+                    except OSError:
+                        shutil.copyfile(capi / name, links / name)
+                binding.append(extension)
+            except OSError as error:
+                if arguments[-1] == 'cuda':
+                    raise OSError('Install Hephaestus in a shorter folder to use CUDA for vocal separation.') from error
+                arguments = (*arguments[:-1], 'cpu')
+        command = [python, '-I', '-B', '-X', 'utf8', os.path.abspath(__file__), *arguments, runtime, *binding]
+        startup = subprocess.STARTUPINFO(lpAttributeList={'handle_list': handles})
+        return subprocess.call(command, stdout=sys.stdout, stderr=sys.stderr, startupinfo=startup,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def run(audio, folder, profile, models, device, runtime_dir=None, short_binding=None):
+    runtime = Path(runtime_dir) if runtime_dir else Path(sys.executable).parent
+    if runtime.name.lower() == 'scripts':
+        runtime = runtime.parent
+    accelerator = runtime.parent / 'accelerator'
+    use_accelerator = device in ('auto', 'cuda') and Path(native_path(accelerator / 'torch/lib/torch_cuda.dll')).is_file()
+    if sys.platform == 'win32':
+        sys.path[:] = [native_path(entry) if os.path.isabs(entry) else entry for entry in sys.path]
+        binding = Path(native_path(accelerator)) / 'onnxruntime/capi/onnxruntime_pybind11_state.pyd'
+        long_accelerator = use_accelerator and len(str(binding)) >= 260
+        if runtime_dir is None and (long_accelerator or len(os.path.abspath(sys.executable)) >= 239):
+            arguments = (audio, folder, profile, models, device)
+            raise SystemExit(run_with_short_image(runtime, arguments, accelerator if long_accelerator else None))
+
+    import hashlib
+    import json
+
+    model_dir = Path(native_path(models))
+    model_name = next((name for name in MODELS[profile] if (model_dir / name).is_file()), MODELS[profile][0])
+    expected = {model_name: '811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000'}
+    if profile == 'quality':
+        expected = {model_name: '5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa',
+                    Path(model_name).with_suffix('.yaml').name: '2bfdd16c656bd9519aba757cc4f8834b7ede675eb1e00ec4772d74ae1c41af7f'}
+    for name, digest in expected.items():
+        with (model_dir / name).open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                raise ValueError(f'The selected model does not match the {profile} profile: {name}')
+    if use_accelerator:
+        sys.path.insert(0, native_path(accelerator))
+        if short_binding:
+            import importlib.util
+            import torch
+            name = 'onnxruntime.capi.onnxruntime_pybind11_state'
+            spec = importlib.util.spec_from_file_location(name, short_binding)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            sys.modules[name] = module
+    output = Path(native_path(folder))
+    _, details = isolate(Path(native_path(audio)), output, profile, model_dir, device, model_name)
+    (output / 'separation.json').write_text(json.dumps(details), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    run(*sys.argv[1:])

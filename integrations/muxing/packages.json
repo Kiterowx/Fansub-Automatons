@@ -1,0 +1,130 @@
+{
+  "annotated-types": {
+    "version": "0.8.0",
+    "sha256": "01ae7d40acc0514c479febf088c1f33419fb1c4b8d5a4e94e008ea75c3936421"
+  },
+  "ass": {
+    "version": "1.0.3",
+    "sha256": "fd50ae4b116e31acc537c19d0b180a68c96de7bfcfe6c745221da8f204462e0e"
+  },
+  "ass-tag-analyzer": {
+    "version": "0.0.5",
+    "sha256": "7ab233ab6a124e740a0675aae130ba8ce616f8ce08a3b80e4837f7b70f587f01"
+  },
+  "backports-zstd": {
+    "version": "1.8.0",
+    "sha256": "04df00b194a5c33faf57fd203b7c418da6c2249df9ba4c647bb4e1b58e077ac8"
+  },
+  "certifi": {
+    "version": "2026.10.23",
+    "sha256": "7f417d639e18af9c157afd3d47ee2b0bec00f9fdeb7b0b8e31e5f1b729088dcd"
+  },
+  "charset-normalizer": {
+    "version": "3.5.2",
+    "sha256": "2222b43024d28115f8b5b2d503c054a714c94f8cf75ce51699a43f4ed483bed5"
+  },
+  "comtypes": {
+    "version": "1.4.17",
+    "sha256": "4b7384b677a49f69be1033e47466c0477ecaf14af0f39aff56a0fe7d59e30804"
+  },
+  "findsystemfontsfilename": {
+    "version": "0.3.3",
+    "sha256": "40ad3eb642e55c8c0f663b9eef84e6265e30f578869aae96f531a2715a6d6a0c"
+  },
+  "fontcollector": {
+    "version": "4.0.4",
+    "sha256": "012fc1a38a79a044d575cdb4b175c8acea2f74f3480bf0fbc683303df60e7a19"
+  },
+  "fonttools": {
+    "version": "4.67.0",
+    "sha256": "9db942cbd3d9abdd88898d9792b2bdd9a0565d1c1648f42a3af4e06e3a19dd28"
+  },
+  "freetype-py": {
+    "version": "2.5.1",
+    "sha256": "7bd14f632a95d3934a1f5892291db05819bc00f777f5290ebcabb6a22f838406"
+  },
+  "idna": {
+    "version": "3.20",
+    "sha256": "8847201ade8b75156cb43ce6901bf541abfb860da08815e23687998330dc82a9"
+  },
+  "langcodes": {
+    "version": "3.5.1",
+    "sha256": "ba4065051ab063163393d637870001b582d4a39263a926166d47836ac5c1c69b"
+  },
+  "language-data": {
+    "version": "1.4.0",
+    "sha256": "ab133f17f64674ca61c6881a3ebbff0b83bbbbaf7995f47b9668fdf6b23911df"
+  },
+  "marisa-trie": {
+    "version": "1.4.1",
+    "sha256": "d2e152d5e572c596e155dcc3fd7ea322564ac3df39b780ea0a0eff8f92bbc631"
+  },
+  "markdown-it-py": {
+    "version": "4.2.0",
+    "sha256": "8816e111d051841c161d5236cbc4d964954ac3f8f8124e34031b275770e10bd7"
+  },
+  "mdurl": {
+    "version": "0.1.2",
+    "sha256": "cef58e7124c5ef65010297091e9e691023fd9b09efd764ac7eba0f5a8407399d"
+  },
+  "mkvinfo": {
+    "version": "0.0.3",
+    "sha256": "c838cd928d3b971cdefc0bc82565f57a383119ad0c4a255b0664938ec9aa803f"
+  },
+  "muxtools": {
+    "version": "0.4.3",
+    "sha256": "b3b435dfe60eaa065a139c07f698920c94016f2a77e594118115af522c2fe7f0"
+  },
+  "psutil": {
+    "version": "7.2.2",
+    "sha256": "19e899731f4348e6df8076bf6d16c7283a4fefe5d2c353311debaaccb224949c"
+  },
+  "pydantic": {
+    "version": "2.14.1",
+    "sha256": "21546a860831894ef8ed66d2a3b3ecb51f9416fdea473331aea08a0c41381d21"
+  },
+  "pydantic-core": {
+    "version": "2.50.1",
+    "sha256": "3a2d9ccd28b9594cbd377b1ca37f3de04307508f9e86e5cb7f45adbe60581964"
+  },
+  "pygments": {
+    "version": "2.21.0",
+    "sha256": "48e33dcbf788a7b54f9b399ab57e182f76ea12201d213a173fb445f4c8fbc578"
+  },
+  "pyparsebluray": {
+    "version": "0.1.4",
+    "sha256": "138520bfcbf9f1668b16ce5d0801cc6eb968401e8dc30a242298a652d506cb31"
+  },
+  "requests": {
+    "version": "2.34.2",
+    "sha256": "0031c4edce2b89290681d7df66780cd54ec093e73ab1170203b66b3b2f9af0a0"
+  },
+  "rich": {
+    "version": "15.0.0",
+    "sha256": "3d1c5fb4ebf4e92e6adde13cd9d8ae16db2a943f8de59718e53cd5a6155624db"
+  },
+  "typed-ffmpeg-compatible": {
+    "version": "3.7.1",
+    "sha256": "dd05f29f8f9cc10e31cfb4686f0334a1385e42918cbedbe3555a03f8b61375d3"
+  },
+  "typing-extensions": {
+    "version": "4.16.0",
+    "sha256": "131fa4b9906e1b47e624434b7670f097c5c81aa665f012c2395c02433307a026"
+  },
+  "typing-inspection": {
+    "version": "0.4.4",
+    "sha256": "bb40ada2932ee877d5be2a7394cd8c409d65b599c8a485bb0f9c867d649c66c9"
+  },
+  "urllib3": {
+    "version": "2.8.0",
+    "sha256": "9ef02fd4d5240c7b141f4502ddf9627f39fa8b9b238e09214d7efeae763fbea0"
+  },
+  "videotimestamps": {
+    "version": "1.2.0",
+    "sha256": "c0bb6833d2e737de8bbc1e9c026248e6a7b8b3056be15340f65e05a0fbcabc66"
+  },
+  "wget": {
+    "version": "3.2",
+    "sha256": "79fc417dfc553fb76f125c7cb57d093735fb9cc17ea64adae7fb770cc51d7190"
+  }
+}

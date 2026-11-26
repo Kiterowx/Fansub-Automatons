@@ -1,7 +1,7 @@
 local DependencyControl = require("l0.DependencyControl")
 local depctrl = DependencyControl({
     name = "kite.UI",
-    version = "2.0.3",
+    version = "2.0.4",
     description = "Shared Kite dialogs, settings persistence and action utilities",
     author = "Kiterow",
     url = "https://github.com/Kiterowx/Kite-Aegisub-Scripts",
@@ -510,7 +510,7 @@ return Settings
 end)()
 
 local UI = (function(Settings)
-local moduleVersion = "2.0.3"
+local moduleVersion = "2.0.4"
 local UI = { VERSION = moduleVersion, version = moduleVersion }
 
 local function safeRequire(name)
@@ -529,6 +529,7 @@ local actionsVersion = "1.0.0"
 local Actions = {VERSION=actionsVersion, version=actionsVersion}
 local commandPrefix = "automation/lua/"
 local settingsPath = "?user/config/kite.settings.json"
+local catalogPath = "?user/cache/kite.actions"
 local defaultMenuRoot = ": Kite Hotkeys :"
 local defaultFavoritesRoot = "Favorites"
 local registry, order, favoritePaths = {}, {}, {}
@@ -646,25 +647,35 @@ function Actions.attach(owner)
     end
 end
 
-function Actions.publish()
+local function sameCommands(current, entries)
+    if type(current)~="table" then return false end
+    for command, entry in pairs(entries) do
+        if not Core.shallowEqual(entry, current[command]) then return false end
+    end
+    for command in pairs(current) do
+        if not entries[command] then return false end
+    end
+    return true
+end
+
+function Actions.publish(destination)
     if not namespace then return true end
     local entries = {}
     for _, command in ipairs(order) do
         local entry=registry[command]
         entries[command]={menu=entry.menu,description=entry.description}
     end
+    if destination=="cache" then
+        if not namespace:match("^kite%.[%w_%-]+$") then return false, "Invalid catalog namespace." end
+        local file = catalogPath .. "/" .. namespace .. ".json"
+        if sameCommands(Settings.readJson(file), entries) then return true end
+        return Settings.writeJson(file, entries)
+    end
     local store=Settings.open("kite.Actions."..namespace,actionsVersion,{main={commands={}}})
     local _, loaded, message = store:load()
     if not loaded then return false, message end
     local current = store:values("main").commands
-    local unchanged = true
-    for command, entry in pairs(entries) do
-        if not Core.shallowEqual(entry, current[command]) then unchanged = false; break end
-    end
-    if unchanged then
-        for command in pairs(current) do if not entries[command] then unchanged = false; break end end
-    end
-    if unchanged then return true end
+    if sameCommands(current, entries) then return true end
     store:update("main",{commands=entries})
     return store:write()
 end
@@ -672,8 +683,26 @@ end
 function Actions.catalog()
     local data = Settings.readJson(settingsPath) or {}
     local entries = {}
+    local cached = {}
+    local dir = Settings.path(catalogPath)
+    local opened, files, directory = pcall(function() return require("lfs").dir(dir) end)
+    if opened then
+        for file in files, directory do
+            local owner = file:match("^(kite%.[%w_%-]+)%.json$")
+            local commands = owner and Settings.readJson(dir .. "/" .. file)
+            if type(commands)=="table" then
+                cached[owner]=true
+                for command, entry in pairs(commands) do
+                    if type(entry)=="table" and type(entry.menu)=="string" and command==Actions.command(owner,entry.menu) then
+                        entries[command]=entry
+                    end
+                end
+            end
+        end
+    end
     for name, section in pairs(data) do
-        if type(name)=="string" and name:match("^kite%.Actions%.") and type(section)=="table" then
+        local owner = type(name)=="string" and name:match("^kite%.Actions%.(.+)$")
+        if owner and not cached[owner] and type(section)=="table" then
             local commands=type(section.main)=="table" and section.main.commands
             for command, entry in pairs(type(commands)=="table" and commands or {}) do
                 if type(command)=="string" and type(entry)=="table" then entries[command]=entry end
