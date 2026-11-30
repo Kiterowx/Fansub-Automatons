@@ -1,5 +1,5 @@
 local DependencyControl = require("l0.DependencyControl")
-local depctrl = DependencyControl({name="kite.Automatons", moduleName="kite.Automatons", version="1.4.4",
+local depctrl = DependencyControl({name="kite.Automatons", moduleName="kite.Automatons", version="1.4.5",
     author="Kiterow", description="Fansub Automatons runtime and Hephaestus services",
     feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
     {{"kite.PyBridge",version="2.0.3",feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"}, {"l0.dkjson",version="0.7.0",feed="https://raw.githubusercontent.com/TypesettingTools/DependencyControl/publish/DependencyControl.json"}}})
@@ -279,13 +279,46 @@ int HephUnmap(const void *) __asm__("UnmapViewOfFile");
         return pipe, name
     end
 
-    local function exchange(pipe, child, request, onFrame, maxReply)
+    local function progressReader(pipe, pid)
+        local count, buffer = ffi.new("uint32_t[1]"), ffi.new("uint8_t[4096]")
+        local pending, connected, closed = "", false, false
+        return function()
+            if closed then return end
+            if not connected then
+                kernel.HephConnect(pipe, nil)
+                if kernel.HephClient(pipe, count) == 0 then return end
+                assert(count[0] == pid, "Unexpected timing progress client.")
+                connected = true
+            end
+            while true do
+                if kernel.HephRead(pipe, buffer, ffi.sizeof(buffer), count, nil) == 0 then
+                    closed = kernel.HephError() ~= 232
+                    return
+                end
+                if count[0] == 0 then return end
+                pending = pending .. ffi.string(buffer, count[0])
+                for line in pending:gmatch("([^\n]*)\n") do
+                    local percent, label = line:match("^(%d+)\t([^\r\n]+)$")
+                    percent = tonumber(percent)
+                    if percent and percent <= 100 then
+                        aegisub.progress.task(label)
+                        aegisub.progress.set(percent)
+                    end
+                end
+                pending = pending:match("([^\n]*)$")
+                assert(#pending < 1024, "Invalid timing progress record.")
+            end
+        end
+    end
+
+    local function exchange(pipe, child, request, onFrame, maxReply, readProgress)
         local connected, closed, writeClosed, offset = false, false, false, 1
         local count, buffer = ffi.new("uint32_t[1]"), ffi.new("uint8_t[65536]")
         local chunks, length = {}, 0
         local deadline = tonumber(kernel.HephTicks()) + 15000
         while true do
             if aegisub.progress.is_cancelled() then return nil, "Cancelled.", 130 end
+            if readProgress then readProgress() end
             if not connected then
                 assert(tonumber(kernel.HephTicks()) <= deadline, "Timed out opening the Hephaestus session.")
                 kernel.HephConnect(pipe, nil)
@@ -393,9 +426,9 @@ int HephUnmap(const void *) __asm__("UnmapViewOfFile");
         return true
     end
 
-    local function run(exe, args, request, onFrame)
+    local function run(exe, args, request, onFrame, vocalProgress)
         local pipe, name = createPipe()
-        local process, auth, attributeList, job
+        local process, auth, progress, attributeList, job
         local handles = ffi.new("void *[2]")
         local jobs = ffi.new("void *[1]")
         local function closeKey(i)
@@ -403,6 +436,7 @@ int HephUnmap(const void *) __asm__("UnmapViewOfFile");
         end
         local ok, result, message, code = pcall(function()
             auth = createPipe(name .. "-auth")
+            if vocalProgress then progress = createPipe(name .. "-progress") end
             local secret = ffi.new("uint8_t[32]")
             assert(bcrypt.HephRandom(nil, secret, 32, 2) == 0, "Could not create a session key.")
             local proof = proofFor(secret, name)
@@ -440,13 +474,15 @@ int HephUnmap(const void *) __asm__("UnmapViewOfFile");
             closeKey(0)
             if not verify(auth, child, proof) then return nil, "Cancelled.", 130 end
             local maxReply = (args[1] == "warp" or args[1] == "drawing") and 128 or 8
-            return exchange(pipe, {process=process, pid=child.pid, running=true}, request, onFrame, maxReply * 1024 * 1024)
+            return exchange(pipe, {process=process, pid=child.pid, running=true}, request, onFrame, maxReply * 1024 * 1024,
+                progress and progressReader(progress, child.pid))
         end)
         closeKey(0)
         closeKey(1)
         if attributeList then kernel.HephDeleteAttributes(attributeList) end
         jobs[0] = nil
         if auth then kernel.HephClose(auth) end
+        if progress then kernel.HephClose(progress) end
         kernel.HephClose(pipe)
         if process ~= nil then
             if kernel.HephWait(process, 3000) == 258 then
@@ -700,7 +736,8 @@ function M.nativeCall(exe, arguments, input, frameRange)
             return Json.encode(frame) .. "\n"
         end
     end
-    local ok, result, message, code = pcall(M.native().run, exe, arguments, request, serve)
+    local vocalProgress = arguments[1] == "timing" and input and (input.operation == "isolate" or input.operation == "all")
+    local ok, result, message, code = pcall(M.native().run, exe, arguments, request, serve, vocalProgress)
     if release then release() end
     if not ok then error(result, 0) end
     if not result then

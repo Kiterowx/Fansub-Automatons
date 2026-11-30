@@ -4,7 +4,7 @@ package.preload["Yutils"] = function() return require("tstools.Yutils") end
 script_name = "Hephaestus Fansubber"
 script_description = "Drawing, Mask, Motion, Warp, Timing, Blur and Muxing for Aegisub."
 script_author = "Kiterow"
-script_version = "1.4.4"
+script_version = "1.4.5"
 script_namespace = "kite.Hephaestus"
 
 local DependencyControl = require("l0.DependencyControl")
@@ -15,7 +15,7 @@ local dependencies = DependencyControl({
         {"ZF.main", version="2.3.0", feed="https://raw.githubusercontent.com/TypesettingTools/zeref-Aegisub-Scripts/main/DependencyControl.json"},
         {"aka.command", version="1.0.2", feed="https://raw.githubusercontent.com/Akatmks/Akatsumekusa-Aegisub-Scripts/master/DependencyControl.json"},
         {"kite.AssContext", version="2.0.1", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
-        {"kite.Automatons", version="1.4.4", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
+        {"kite.Automatons", version="1.4.5", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.Core", version="2.0.3", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.MotionEngine", version="3.9.2", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.PyBridge", version="2.0.4", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
@@ -3751,6 +3751,7 @@ end
 
 local function registerAutoMuxing()
     local Bridge, UI = require("kite.PyBridge"), require("kite.UI")
+    local settings = UI.settings("kite.AutoMuxing", "1.0.0", {release={group=""}})
     local styleFormat = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
     local eventFormat = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
 
@@ -3797,15 +3798,13 @@ local function registerAutoMuxing()
     local function options(req, found)
         local videos, videoIds = trackList(found.videos)
         local audios, audioIds = trackList(found.audios, found.audio_languages)
-        local groups
-        if type(found.groups) == "table" and #found.groups > 0 then
-            groups = {"Select a group…"}
-            for _, group in ipairs(found.groups) do groups[#groups+1] = group end
-        end
+        local groups = found.groups or {}
+        local buttons = {"Mux","Choose XML","Cancel"}
+        if #groups > 0 then table.insert(buttons, 2, "Choose group") end
         local embedded, xml, none = "From the open MKV", "XML file", "No chapters"
         local chapterSources = {"Select a source…", xml, none}
         if found.has_embedded_chapters then table.insert(chapterSources, 2, embedded) end
-        local v = {series=found.series, episode=found.episode, group=found.group~="" and found.group or (groups and groups[1] or ""), bd=found.bd, credit=found.credit,
+        local v = {series=found.series, episode=found.episode, group=found.group or "", bd=found.bd, credit=found.credit,
             video=videos[1], audio=audios[1], audio_lang="", sub_lang=found.sub_lang or "und", chapter=found.chapter,
             chapter_source=found.has_embedded_chapters and embedded or (found.chapter~="" and xml or chapterSources[1]),
             output=found.output, font_dirs=found.font_dirs}
@@ -3818,7 +3817,7 @@ local function registerAutoMuxing()
             end
             field("Series or film title", "series")
             field("Episode (leave blank for a film)", "episode")
-            field("Group", "group", groups)
+            field("Release group", "group")
             field("ASS credit (Original Script)", "credit")
             field("Video · " .. req.video:match("[^\\/]+$"), "video", videos)
             field("Audio · " .. req.audio:match("[^\\/]+$"), "audio", audios)
@@ -3830,20 +3829,30 @@ local function registerAutoMuxing()
             field("Output folder", "output")
             local y = #controls / 2
             controls[#controls+1] = {class="checkbox",name="bd",label="Include BD in the filename",value=v.bd,x=0,y=y,width=5,height=1}
-            local button, values = aegisub.dialog.display(controls, {"Mux","Choose XML","Cancel"}, {ok="Mux",close="Cancel"})
+            local button, values = aegisub.dialog.display(controls, buttons, {ok="Mux",close="Cancel"})
             if not button or button=="Cancel" then return end
             v = values
-            if button=="Choose XML" then
+            if button=="Choose group" then
+                local current = groups[1]
+                for _, group in ipairs(groups) do if group==v.group then current=group; break end end
+                local pick, choice = aegisub.dialog.display({
+                    {class="dropdown",name="group",items=groups,value=current,x=0,y=0,width=8,height=1}
+                }, {"Use group","Cancel"}, {ok="Use group",close="Cancel"})
+                if pick=="Use group" then v.group=choice.group end
+            elseif button=="Choose XML" then
                 local path = choose("Select chapter XML", Bridge.parentPath(req.video), "Matroska XML|*.xml")
                 if path then v.chapter, v.chapter_source = path, xml end
             else
                 local vid, aid = videoIds[v.video], audioIds[v.audio]
                 local lang = found.audio_languages[tostring(aid)]
                 local episode = Bridge.trim(v.episode)
+                v.group = Bridge.trim(v.group)
                 if not vid or not aid then
                     UI.message("Select the video and audio tracks to include in the MKV.")
-                elseif Bridge.trim(v.group)=="" or (groups and v.group==groups[1]) then
+                elseif v.group=="" then
                     UI.message("Enter a release group.")
+                elseif v.group:find('[<>:"/\\|?*%[%]%z\1-\31]') then
+                    UI.message('Remove control characters and any of [ ] < > : " / \\ | ? * from the release group.')
                 elseif Bridge.trim(v.series)=="" or Bridge.trim(v.output)=="" then
                     UI.message("Enter a title and an output folder.")
                 elseif episode~="" and not episode:match("^%d+$") and not episode:match("^%d+%.%d+$") then
@@ -3882,6 +3891,7 @@ local function registerAutoMuxing()
         if not paths then UI.message(message); return selection end
         local function process()
             local req = {video=video, audio=audio, script_dir=scriptDir, snapshot=paths.ass}
+            req.last_group = settings:values("release").group
             req.credit, req.sub_lang = snapshot(subs, paths.ass)
             req.script_name = aegisub.file_name and aegisub.file_name() or ""
             aegisub.progress.title("Auto Muxing")
@@ -3893,6 +3903,9 @@ local function registerAutoMuxing()
             local result, problem = Automatons.muxCall(engine, "mux", req)
             if not result then error(problem, 0) end
             local warning = result.warning and result.warning ~= "" and ("\n\n" .. result.warning) or ""
+            settings:update("release", {group=req.group})
+            local saved, reason = settings:write()
+            if not saved then warning = warning .. "\n\nCould not save the release group: " .. tostring(reason) end
             UI.message(result.path .. "\n\nFonts: " .. result.fonts .. "\nCRC32: " .. result.crc32 .. "\nSHA-256: " .. result.sha256 .. warning)
         end
         local ok, why = pcall(process)

@@ -34,13 +34,14 @@ impl Voice {
     }
 
     pub fn intervals(&mut self, pcm: &[i16], offset: i64) -> Result<Vec<(i64, i64)>, String> {
-        self.normalized_intervals(pcm.len(), |i| f32::from(pcm[i]) / 32768., offset)
+        self.normalized_intervals(pcm.len(), |i| f32::from(pcm[i]) / 32768., offset, |_| {})
     }
     pub fn normalized_intervals(
         &mut self,
         length: usize,
         sample: impl Fn(usize) -> f32,
         offset: i64,
+        mut progress: impl FnMut(usize),
     ) -> Result<Vec<(i64, i64)>, String> {
         let mut state = vec![0f32; 256];
         let mut context = [0f32; 64];
@@ -91,6 +92,7 @@ impl Voice {
                     quiet = None;
                 }
             }
+            progress((base + 512).min(length));
         }
         if let Some(a) = start {
             close(a, (length as i64 + 15) / 16);

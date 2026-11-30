@@ -1,9 +1,10 @@
+use super::progress::{Progress, ffmpeg_stderr, run_child};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::os::windows::process::CommandExt;
 use std::{
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -53,7 +54,7 @@ pub(super) fn tool(spec: &Option<PathBuf>, name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn waveform(r: &Export, temp: &mut File) -> Result<(), String> {
+fn waveform(r: &Export, temp: &mut File, progress: &mut Progress, duration: Option<u64>) -> Result<(), String> {
     let mut cmd = Command::new(tool(&r.ffmpeg, "ffmpeg"));
     cmd.creation_flags(0x08000000)
         .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
@@ -99,6 +100,7 @@ fn waveform(r: &Export, temp: &mut File) -> Result<(), String> {
         loop {
             let n = decoder.read(&mut bytes[used..])?;
             let len = used + n;
+            let previous = total;
             for b in bytes[..len].chunks_exact(2) {
                 let sample = i16::from_le_bytes([b[0], b[1]]);
                 pair = [pair[0].min(sample), pair[1].max(sample)];
@@ -107,6 +109,9 @@ fn waveform(r: &Export, temp: &mut File) -> Result<(), String> {
                     minima.push(pair);
                     pair = [i16::MAX, i16::MIN];
                 }
+            }
+            if previous / 48000 != total / 48000 {
+                progress.media("Building the waveform", 94, 96, total * 1000 / 48, duration);
             }
             if n == 0 {
                 if len % 2 != 0 {
@@ -181,14 +186,18 @@ fn waveform(r: &Export, temp: &mut File) -> Result<(), String> {
     write.map_err(|e| e.to_string())
 }
 
-fn keyframes(r: &Export, temp: &mut File) -> Result<(), String> {
+fn keyframes(r: &Export, temp: &mut File, progress: &mut Progress) -> Result<(), String> {
     let work = tempfile::Builder::new()
         .prefix(".scxvid-")
         .tempdir_in(r.output.parent().ok_or("Invalid keyframe path.")?)
         .map_err(|e| e.to_string())?;
-    let mut decoder = Command::new(tool(&r.ffmpeg, "ffmpeg"))
+    let ffmpeg = tool(&r.ffmpeg, "ffmpeg");
+    let duration = if progress.enabled() { media_duration_us(&ffmpeg, &r.source, "v:0") } else { None };
+    let mut diagnostics = tempfile::tempfile().map_err(|e| e.to_string())?;
+    let encoder_stderr = diagnostics.try_clone().map_err(|e| e.to_string())?;
+    let mut decoder = Command::new(ffmpeg)
         .creation_flags(0x08000000)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:2", "-i"])
         .arg(&r.source)
         .args([
             "-map",
@@ -205,7 +214,7 @@ fn keyframes(r: &Export, temp: &mut File) -> Result<(), String> {
             "pipe:1",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let scxvid = r
@@ -219,27 +228,33 @@ fn keyframes(r: &Export, temp: &mut File) -> Result<(), String> {
                 .filter(|p| p.is_file())
         })
         .unwrap_or_else(|| PathBuf::from("scxvid"));
-    let output = Command::new(scxvid)
+    let encoder = Command::new(scxvid)
         .creation_flags(0x08000000)
         .current_dir(work.path())
         .arg("keyframes.log")
         .stdin(decoder.stdout.take().unwrap())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    if output.as_ref().is_err() {
+        .stderr(encoder_stderr)
+        .spawn();
+    let mut encoder = encoder.map_err(|e| {
         let _ = decoder.kill();
-    }
+        let _ = decoder.wait();
+        format!("SCXvid: {e}")
+    })?;
+    let report = ffmpeg_stderr(decoder.stderr.take().unwrap(), |us| {
+        progress.media("Sending video to SCXvid", 96, 99, us, duration);
+    });
     let decoded = decoder.wait().map_err(|e| e.to_string())?;
-    let output = output.map_err(|e| format!("SCXvid: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "SCXvid: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
+    let status = encoder.wait().map_err(|e| format!("SCXvid: {e}"))?;
+    if !status.success() {
+        diagnostics.rewind().map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        diagnostics.take(16384).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        return Err(format!("SCXvid ({status}): {}", String::from_utf8_lossy(&bytes)));
     }
+    let report = report.map_err(|e| e.to_string())?;
     if !decoded.success() {
-        return Err(format!("FFmpeg failed to decode the video ({decoded})."));
+        return Err(format!("FFmpeg failed to decode the video ({decoded}). {report}"));
     }
     let mut log = File::open(work.path().join("keyframes.log")).map_err(|e| e.to_string())?;
     if std::io::copy(&mut log, temp).map_err(|e| e.to_string())? == 0 {
@@ -263,7 +278,7 @@ fn signal_stem(raw: &str) -> Result<&str, String> {
         .ok_or_else(|| "Invalid signal file name.".into())
 }
 
-fn signals(r: &Export, temp: &Path, stem: &str) -> Result<Vec<PathBuf>, String> {
+fn signals(r: &Export, temp: &Path, stem: &str, progress: &mut Progress, duration: Option<u64>) -> Result<Vec<PathBuf>, String> {
     let home = r.home.as_deref().unwrap_or(Path::new("."));
     let mut paths = super::signals::write(
         &r.source,
@@ -273,18 +288,66 @@ fn signals(r: &Export, temp: &Path, stem: &str) -> Result<Vec<PathBuf>, String> 
         &tool(&r.ffmpeg, "ffmpeg"),
         r.stream,
         &r.operation,
+        progress,
+        duration,
     )
     .map_err(|e| e.to_string())?;
     if matches!(r.operation.as_str(), "all" | "signals") {
         let graph = temp.join(format!("{stem}.waveform.json"));
         let mut file = File::create(&graph).map_err(|e| e.to_string())?;
-        waveform(r, &mut file)?;
+        progress.update(94, "Building the waveform");
+        waveform(r, &mut file, progress, duration)?;
         paths.push(graph);
     }
     Ok(paths)
 }
 
+fn lock_publication(folder: &Path) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::{
+        Foundation::ERROR_SHARING_VIOLATION,
+        Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE,
+    };
+
+    let path = folder.join(".hephaestus-timing.lock");
+    let start = Instant::now();
+    loop {
+        match File::options().write(true).create_new(true).share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(&path)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+                || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+            {
+                if start.elapsed() >= Duration::from_secs(30) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                        "Timed out waiting to publish in the output folder."));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn check_destination(r: &Export, out: &Path) -> Result<(), String> {
+    if out.exists() && (!r.overwrite || !out.is_file()) {
+        return Err(format!("Output already exists: {}", out.display()));
+    }
+    if let Ok(dest) = out.canonicalize() {
+        if std::iter::once(&r.source)
+            .chain(r.video.iter())
+            .any(|p| p.canonicalize().is_ok_and(|s| s == dest))
+        {
+            return Err("An output would replace an input.".into());
+        }
+    }
+    Ok(())
+}
+
 fn publish(r: &Export, temp: tempfile::TempDir, paths: Vec<PathBuf>) -> Result<Value, String> {
+    let _lock = lock_publication(&r.output).map_err(|e| e.to_string())?;
     let backup = temp.path().join("previous");
     fs::create_dir(&backup).map_err(|e| e.to_string())?;
     let outputs = paths
@@ -292,17 +355,7 @@ fn publish(r: &Export, temp: tempfile::TempDir, paths: Vec<PathBuf>) -> Result<V
         .map(|p| r.output.join(p.file_name().unwrap()))
         .collect::<Vec<_>>();
     for out in &outputs {
-        if out.exists() && (!r.overwrite || !out.is_file()) {
-            return Err(format!("Output already exists: {}", out.display()));
-        }
-        if let Ok(dest) = out.canonicalize() {
-            if std::iter::once(&r.source)
-                .chain(r.video.iter())
-                .any(|p| p.canonicalize().is_ok_and(|s| s == dest))
-            {
-                return Err("An output would replace an input.".into());
-            }
-        }
+        check_destination(r, out)?;
     }
     let mut applied: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (src, out) in paths.iter().zip(&outputs) {
@@ -350,27 +403,44 @@ fn publish(r: &Export, temp: tempfile::TempDir, paths: Vec<PathBuf>) -> Result<V
     Ok(json!({"outputs":outputs}))
 }
 
+fn ffprobe(ffmpeg: &Path) -> PathBuf {
+    let sibling = ffmpeg.with_file_name("ffprobe.exe");
+    if sibling.is_file() { sibling } else { tool(&None, "ffprobe") }
+}
+
+fn media_duration_us(ffmpeg: &Path, source: &Path, stream: &str) -> Option<u64> {
+    let out = Command::new(ffprobe(ffmpeg))
+        .creation_flags(0x08000000)
+        .args(["-v", "error", "-select_streams", stream, "-show_entries", "stream=duration:stream_tags=duration", "-of", "json"])
+        .arg(source).output().ok()?;
+    let metadata: Value = serde_json::from_slice(&out.stdout).ok()?;
+    let stream = metadata["streams"].get(0)?;
+    let seconds = stream["duration"].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| {
+        let tag = stream["tags"].as_object()?.iter().find(|(k, _)| k.eq_ignore_ascii_case("duration"))?.1.as_str()?;
+        tag.split(':').try_fold(0., |s, part| Some(s * 60. + part.parse::<f64>().ok()?))
+    })?;
+    (out.status.success() && seconds.is_finite() && seconds > 0.).then_some((seconds * 1_000_000.) as u64)
+}
+
 fn convert(
     ffmpeg: &Path,
     source: &Path,
     stream: u32,
     target: &Path,
     args: &[&str],
+    mut on_time: impl FnMut(u64),
 ) -> Result<(), String> {
-    let out = Command::new(ffmpeg)
-        .creation_flags(0x08000000)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+    let mut cmd = Command::new(ffmpeg);
+    cmd.creation_flags(0x08000000)
+        .args(["-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1", "-i"])
         .arg(source)
         .args(["-map", &format!("0:a:{stream}"), "-vn"])
-        .args(args)
-        .arg(target)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!("FFmpeg: {}", String::from_utf8_lossy(&out.stderr)))
-    }
+        .args(args).arg(target);
+    run_child(&mut cmd, "FFmpeg", |line| {
+        if let Some(us) = line.strip_prefix("out_time_us=").and_then(|time| time.parse().ok()) {
+            on_time(us);
+        }
+    })
 }
 
 pub(super) fn python_command(python: &Path) -> Result<Command, String> {
@@ -390,19 +460,11 @@ pub(super) fn python_command(python: &Path) -> Result<Command, String> {
     Ok(Command::new(path))
 }
 
-fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
-    let profile = r.profile.as_deref().unwrap_or("quality");
-    let device = match r.device.as_deref().unwrap_or("auto") {
-        "directml" => "cpu",
-        value => value,
-    };
-    if !matches!(profile, "quality" | "fast") || !matches!(device, "auto" | "cpu" | "cuda") {
-        return Err("Unsupported separation profile or device.".into());
-    }
-    let (root, python) = [
-        r.separator.clone(),
+pub(super) fn separator_runtime(preferred: Option<&Path>, home: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    [
+        preferred.map(Path::to_owned),
         hephaestus_ort::resource("providers/separator"),
-        r.home.as_ref().map(|p| p.join("providers/separator")),
+        home.map(|p| p.join("providers/separator")),
     ]
     .into_iter()
     .flatten()
@@ -413,7 +475,19 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
             .find(|path| path.is_file())
             .map(|python| (root, python))
     })
-    .ok_or("Install Timing to use vocal separation.")?;
+}
+
+fn separate(r: &Export, temp: &Path, ffmpeg: &Path, progress: &mut Progress, encode_start: u8) -> Result<PathBuf, String> {
+    let profile = r.profile.as_deref().unwrap_or("quality");
+    let device = match r.device.as_deref().unwrap_or("auto") {
+        "directml" => "cpu",
+        value => value,
+    };
+    if !matches!(profile, "quality" | "fast") || !matches!(device, "auto" | "cpu" | "cuda") {
+        return Err("Unsupported separation profile or device.".into());
+    }
+    let (root, python) = separator_runtime(r.separator.as_deref(), r.home.as_deref())
+        .ok_or("Install Timing to use vocal separation.")?;
     let model = [
         r.model_dir.clone(),
         Some(root.join("models")),
@@ -433,6 +507,9 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
     })
     .ok_or("Install the vocal separation models for Timing.")?;
     let input = temp.join("input.flac");
+    progress.update(0, "Extracting audio");
+    let duration = if progress.enabled() { media_duration_us(ffmpeg, &r.source, &format!("a:{}", r.stream)) } else { None };
+    let mut positive_time = false;
     convert(
         ffmpeg,
         &r.source,
@@ -448,7 +525,25 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
             "-compression_level",
             "3",
         ],
+        |us| {
+            positive_time |= us > 0;
+            progress.media("Extracting audio", 0, 8, us, duration);
+        },
     )?;
+    if !positive_time {
+        let packet = Command::new(ffprobe(ffmpeg))
+            .creation_flags(0x08000000)
+            .args(["-v", "error", "-select_streams", "a:0", "-read_intervals", "%+#1",
+                   "-show_entries", "packet=size", "-of", "csv=p=0"])
+            .arg(&input).output().map_err(|e| format!("Could not inspect the extracted audio: {e}"))?;
+        if !packet.status.success() {
+            return Err("Could not read the extracted audio stream.".into());
+        }
+        if String::from_utf8_lossy(&packet.stdout).trim().parse::<u64>().unwrap_or(0) == 0 {
+            return Err("The selected audio stream contains no samples.".into());
+        }
+    }
+    progress.update(8, "Loading the separation model");
     let script = temp.join("separator.py");
     fs::write(&script, include_bytes!("separator.py")).map_err(|e| e.to_string())?;
     let paths = std::env::var_os("PATH").unwrap_or_default();
@@ -484,14 +579,13 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
     ] {
         child.env(key, temp.join("cache").join(key));
     }
-    let out = child.output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        let message = String::from_utf8_lossy(&out.stderr);
-        if message.trim().is_empty() {
-            return Err(format!("The vocal separator stopped with {}.", out.status));
+    child.env("HEPHAESTUS_VOCAL_PROGRESS", if progress.enabled() { "1" } else { "0" });
+    run_child(&mut child, "Vocal separator", |line| {
+        let Some((fraction, label)) = line.strip_prefix("@progress\t").and_then(|s| s.split_once('\t')) else { return };
+        if let Ok(value @ 0..=1000) = fraction.parse::<u32>() {
+            progress.update(8 + (u32::from(encode_start - 8) * value / 1000) as u8, label);
         }
-        return Err(format!("Vocal separator: {}", message.trim()));
-    }
+    })?;
     let vocals = temp.join("vocals.flac");
     if !vocals.is_file() {
         return Err("The separator did not produce the requested vocals.".into());
@@ -499,7 +593,7 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path) -> Result<PathBuf, String> {
     Ok(vocals)
 }
 
-fn group(r: &Export) -> Result<Value, String> {
+fn group(r: &Export, progress: &mut Progress) -> Result<Value, String> {
     let raw = r
         .source
         .file_stem()
@@ -541,11 +635,20 @@ fn group(r: &Export) -> Result<Value, String> {
         .map_err(|e| e.to_string())?;
     let mut analysis = r.clone();
     let mut paths = Vec::new();
+    let mut details = None;
+    let mut duration = None;
     if separation {
+        let vocal_name = format!("{stem} - Vocals.{format}");
+        check_destination(r, &r.output.join(&vocal_name))?;
         let ffmpeg = tool(&r.ffmpeg, "ffmpeg");
-        analysis.source = separate(r, tmp.path(), &ffmpeg)?;
+        let (encode_start, encode_end) = if r.operation == "all" { (76, 85) } else { (88, 98) };
+        analysis.source = separate(r, tmp.path(), &ffmpeg, progress, encode_start)?;
         analysis.stream = 0;
-        let vocals = tmp.path().join(format!("{stem} - Vocals.{format}"));
+        let report = File::open(tmp.path().join("separation.json")).map_err(|e| e.to_string())?;
+        let separation: Value = serde_json::from_reader(report).map_err(|e| e.to_string())?;
+        duration = separation["audio_seconds"].as_f64().map(|s| (s * 1_000_000.) as u64);
+        details = Some(separation);
+        let vocals = tmp.path().join(vocal_name);
         let args: &[&str] = if format == "wav" {
             &["-c:a", "pcm_s24le", "-map_metadata", "-1"]
         } else {
@@ -568,12 +671,16 @@ fn group(r: &Export) -> Result<Value, String> {
                 "-1",
             ]
         };
-        convert(&ffmpeg, &analysis.source, 0, &vocals, args)?;
+        progress.update(encode_start, "Encoding vocals");
+        convert(&ffmpeg, &analysis.source, 0, &vocals, args, |us| {
+            progress.media("Encoding vocals", encode_start, encode_end, us, duration);
+        })?;
         paths.push(vocals);
     }
     if r.operation != "isolate" {
-        paths.extend(signals(&analysis, tmp.path(), stem)?);
+        paths.extend(signals(&analysis, tmp.path(), stem, progress, duration)?);
         if let Some(video) = video {
+            if separation { progress.update(96, "Generating keyframes"); }
             let log = tmp.path().join(format!("{stem}{suffix}"));
             let mut stream = File::create_new(&log).map_err(|e| e.to_string())?;
             let request = Export {
@@ -581,17 +688,12 @@ fn group(r: &Export) -> Result<Value, String> {
                 output: log.clone(),
                 ..r.clone()
             };
-            keyframes(&request, &mut stream)?;
+            keyframes(&request, &mut stream, progress)?;
             paths.push(log);
         }
     }
     paths.sort();
-    let details: Option<Value> = if separation {
-        let report = File::open(tmp.path().join("separation.json")).map_err(|e| e.to_string())?;
-        Some(serde_json::from_reader(report).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    if separation { progress.update(99, "Saving outputs"); }
     let mut result = publish(r, tmp, paths)?;
     if let Some(details) = details {
         result["separation"] = details;
@@ -599,7 +701,7 @@ fn group(r: &Export) -> Result<Value, String> {
     Ok(result)
 }
 
-pub(super) fn run(input: Value, base: &Path) -> Result<Value, String> {
+pub(super) fn run(input: Value, base: &Path, progress: &mut Progress) -> Result<Value, String> {
     let mut r: Export = serde_json::from_value(input).map_err(|e| e.to_string())?;
     r.source = base.join(r.source);
     r.output = base.join(r.output);
@@ -654,7 +756,7 @@ pub(super) fn run(input: Value, base: &Path) -> Result<Value, String> {
         r.operation.as_str(),
         "signals" | "retimes" | "spectral" | "envelope" | "isolate" | "all"
     ) {
-        return group(&r);
+        return group(&r, progress);
     }
     let parent = r.output.parent().ok_or("Invalid output path.")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -663,8 +765,8 @@ pub(super) fn run(input: Value, base: &Path) -> Result<Value, String> {
     }
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     match r.operation.as_str() {
-        "waveform" => waveform(&r, temp.as_file_mut())?,
-        "keyframes" => keyframes(&r, temp.as_file_mut())?,
+        "waveform" => waveform(&r, temp.as_file_mut(), progress, None)?,
+        "keyframes" => keyframes(&r, temp.as_file_mut(), progress)?,
         _ => return Err("Unknown timing export operation.".into()),
     }
     temp.as_file().sync_all().map_err(|e| e.to_string())?;

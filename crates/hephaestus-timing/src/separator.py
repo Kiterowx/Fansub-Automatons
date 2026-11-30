@@ -1,5 +1,7 @@
 import logging
 import os
+import subprocess
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import sys
 import time
@@ -13,18 +15,58 @@ OVERLAP_SECONDS = 4
 GUARD_SECONDS = 1
 
 
-def _adaptive_mdx_batch(torch, active: str) -> int:
-    if active != 'cuda':
-        return 1
+def _report(fraction, label):
+    if os.environ.get('HEPHAESTUS_VOCAL_PROGRESS') == '1':
+        print(f'@progress\t{fraction}\t{label}', flush=True)
+
+
+@contextmanager
+def _model_windows(separator, report, retained_end=None):
+    progress = os.environ.get('HEPHAESTUS_VOCAL_PROGRESS') == '1'
+    if not progress and retained_end is None:
+        yield
+        return
+    module = sys.modules.get(type(getattr(separator, 'model_instance', None)).__module__)
+    original = getattr(module, 'tqdm', None)
+    if original is None:
+        yield
+        return
+
+    def measured(items, *args, **kwargs):
+        if retained_end is not None and isinstance(items, range) and items.start == 0 and items.step > 0:
+            items = range(0, min(items.stop, retained_end), items.step)
+        windows = original(items, *args, **kwargs)
+        if not progress:
+            yield from windows
+            return
+        total = getattr(windows, 'total', None)
+        last = 0.0
+        if total:
+            report(0, total)
+        for done, window in enumerate(windows, 1):
+            yield window
+            now = time.monotonic()
+            if total and (done == total or now - last >= 0.25):
+                report(done, total)
+                last = now
+
+    module.tqdm = measured
     try:
-        vram, _ = torch.cuda.mem_get_info(0)
-        if vram >= 11 * 1024 ** 3:
-            return 4
-        if vram >= 6 * 1024 ** 3:
-            return 2
-    except Exception:
-        pass
-    return 1
+        yield
+    finally:
+        module.tqdm = original
+
+
+def _roformer_inverse_length(torch, frames, fft, hop):
+    class InverseLength(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            if (func is torch.istft and kwargs.get('n_fft') == fft
+                    and kwargs.get('hop_length') == hop and 'length' not in kwargs):
+                kwargs = dict(kwargs, length=frames)
+            return func(*args, **kwargs)
+
+    return InverseLength()
 
 
 def _cuda_fallback(error, loading=False):
@@ -47,9 +89,28 @@ def _cuda_fallback(error, loading=False):
     )) or ('onnxruntime_providers_cuda' in message and 'failed to load' in message))
 
 
-def _run_chunk(separator, chunk: Path, separated: Path, frames: int, sr: int):
+def _run_chunk(separator, chunk: Path, separated: Path, frames: int, sr: int, direct_mdx: bool, offset=0):
     import numpy as np
     import soundfile as sf
+
+    if direct_mdx:
+        from audio_separator.separator.uvr_lib_v5 import spec_utils
+
+        mix, _ = sf.read(chunk, start=offset, frames=frames, dtype='float32', always_2d=True)
+        if len(mix) != frames:
+            raise RuntimeError('The input audio ended before the requested block.')
+        peak = max(-mix.min(), mix.max())
+        if peak == 0:
+            return mix
+        mix /= peak
+        model = separator.model_instance
+        instrumental = model.demix(mix.T).T
+        model.clear_gpu_cache()
+        instrumental *= model.compensate
+        mix -= instrumental
+        del instrumental
+        mix *= peak
+        return spec_utils.normalize(mix, max_peak=separator.normalization_threshold)
 
     separated.unlink(missing_ok=True)
     if hasattr(separator, '_separate_file'):
@@ -71,6 +132,7 @@ def _run_chunk(separator, chunk: Path, separated: Path, frames: int, sr: int):
 
 
 def isolate(audio, folder, profile, model_dir, device, model_name):
+    from inspect import signature
     import numpy as np
     import soundfile as sf
     import torch
@@ -103,9 +165,12 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
 
     chunk_dir = folder / 'separation'
     chunk_dir.mkdir(parents=True, exist_ok=True)
-    mdx_batch = _adaptive_mdx_batch(torch, active)
 
     class InstalledSeparator(Separator):
+        def check_ffmpeg_installed(self):
+            subprocess.run([os.environ.get('FFMPEG') or 'ffmpeg', '-version'], check=True,
+                           stdout=subprocess.DEVNULL)
+
         def download_model_files(self, filename):
             config = str((model_dir / filename).with_suffix('.yaml').absolute()) if profile == 'quality' else None
             name = 'BS-RoFormer' if config else 'MDX-Net'
@@ -123,22 +188,22 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
             model_file_dir=str(model_dir),
             output_dir=str(chunk_dir),
             output_format='WAV',
-            normalization_threshold=1.0,
+            normalization_threshold=0.9 if profile == 'quality' else 1.0,
             amplification_threshold=0.0,
             output_single_stem='Vocals',
             sample_rate=44100,
             use_soundfile=True,
-            use_autocast=(target_device == 'cuda' and profile == 'quality'),
+            **{precision_option: target_device == 'cuda' and profile == 'quality'},
             mdx_params={
                 'hop_length': 1024,
                 'segment_size': 256,
                 'overlap': 0.25,
-                'batch_size': mdx_batch if target_device == 'cuda' else 1,
+                'batch_size': 1,
                 'enable_denoise': False,
             },
             mdxc_params={
                 'segment_size': 256,
-                'override_model_segment_size': False,
+                'override_model_segment_size': True,
                 'overlap': 4,
                 'batch_size': 1,
                 'pitch_shift': 0,
@@ -148,6 +213,7 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
         sep.onnx_execution_provider = target_providers
         return sep
 
+    precision_option = 'use_native_fp16' if 'use_native_fp16' in signature(Separator).parameters else 'use_autocast'
     loaded = time.perf_counter()
     separator = build_separator(active, providers)
 
@@ -174,22 +240,77 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
             raise
         separator = None
     if separator is None:
+        _report(0, 'Loading the separation model on CPU')
         switch_to_cpu()
 
-    def process_chunk(chunk, separated, frames, sr):
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        known_version = version('audio-separator') == '0.47.0'
+    except PackageNotFoundError:
+        known_version = False
+    architecture = type(separator.model_instance).__module__
+    mdx_windows = (known_version and profile == 'fast'
+                   and architecture == 'audio_separator.separator.architectures.mdx_separator')
+    bs_windows = (known_version and profile == 'quality'
+                  and architecture == 'audio_separator.separator.architectures.mdxc_separator'
+                  and getattr(separator.model_instance, 'roformer_model_type', None) == 'bs_roformer')
+    if bs_windows:
+        transform = separator.model_instance.model_run.stft_kwargs
+        fft, hop = transform['n_fft'], transform['hop_length']
+        bs_segment = hop * (separator.model_instance.segment_size - 1)
+    chunk_file = chunk_dir / 'input.flac'
+    separated = chunk_dir / 'vocals.wav'
+
+    def prepare_chunk(start, frames):
+        padded = (fft // 2 // hop + 1) * hop if bs_windows and 0 < frames <= fft // 2 else frames
+        if mdx_windows and source.subtype in ('PCM_S8', 'PCM_16', 'PCM_24'):
+            return audio, start
+        if start == 0 and frames == total_frames and padded == frames and source.subtype == 'PCM_24':
+            return audio, 0
+        source.seek(start)
+        with sf.SoundFile(chunk_file, 'w', samplerate=sr, channels=source.channels, subtype='PCM_24') as staged:
+            for samples in source.blocks(blocksize=65536, frames=frames, dtype='float32', always_2d=True):
+                staged.write(samples)
+            if staged.frames != frames:
+                raise RuntimeError('The input audio ended before the requested block.')
+            if padded > frames:
+                staged.write(np.zeros((padded - frames, source.channels), dtype='float32'))
+        return chunk_file, 0
+
+    def process_chunk(start, frames, end):
+        chunk, offset = prepare_chunk(start, frames)
+        model_frames = (end - start) * 98 // 100
+
+        def windows(done, count):
+            position = start + model_frames * done // count
+            _report(1000 * position // max(total_frames, 1), f'Separating vocals on {active.upper()} (window {done}/{count})')
+
+        def run_model():
+            retained_end = frames + separator.model_instance.n_fft // 2 if mdx_windows else None
+            inverse = (_roformer_inverse_length(torch, frames, fft, hop)
+                       if bs_windows and fft // 2 < frames < bs_segment and frames % hop else nullcontext())
+            with _model_windows(separator, windows, retained_end), inverse:
+                return _run_chunk(separator, chunk, separated, frames, sr, mdx_windows, offset)
+
+        _report(1000 * start // max(total_frames, 1), f'Separating vocals on {active.upper()}')
         try:
-            return _run_chunk(separator, chunk, separated, frames, sr)
+            out = run_model()
         except (Exception, SystemExit) as error:
             if requested != 'auto' or active != 'cuda' or not _cuda_fallback(error):
                 raise
+        else:
+            return out
+        _report(1000 * start // max(total_frames, 1), 'Retrying separation on CPU')
         switch_to_cpu()
-        return _run_chunk(separator, chunk, separated, frames, sr)
+        return run_model()
 
     inference = time.perf_counter()
     result = folder / 'vocals.flac'
     with sf.SoundFile(audio) as source, sf.SoundFile(result, 'w', samplerate=44100, channels=2, subtype='PCM_24') as target:
         sr = source.samplerate
         total_frames = source.frames
+        if total_frames <= 0:
+            raise ValueError('The selected audio stream contains no samples.')
         audio_seconds = total_frames / sr
         chunk_frames = CHUNK_SECONDS * sr
         overlap_frames = OVERLAP_SECONDS * sr
@@ -198,36 +319,28 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
         step_frames = chunk_frames - overlap_frames
 
         if total_frames <= chunk_frames or blend_frames <= 0:
-            samples = source.read(dtype='float32', always_2d=True)
-            chunk = chunk_dir / 'input.flac'
-            separated = chunk_dir / 'vocals.wav'
-            sf.write(chunk, samples, sr, subtype='PCM_24')
-            n_frames = len(samples)
-            del samples
-            out = process_chunk(chunk, separated, n_frames, sr)
+            out = process_chunk(0, total_frames, total_frames)
+            _report(980, 'Writing separated vocals')
             target.write(out)
-            chunk.unlink(missing_ok=True)
+            chunk_file.unlink(missing_ok=True)
             separated.unlink(missing_ok=True)
         else:
             alpha = (0.5 - 0.5 * np.cos(np.pi * np.linspace(0.0, 1.0, blend_frames, dtype=np.float32)))[:, None]
             pending_tail = None
             cursor = 0
             while cursor < total_frames:
-                source.seek(cursor)
-                to_read = min(chunk_frames, total_frames - cursor)
-                if total_frames - (cursor + to_read) < overlap_frames + sr:
-                    to_read = total_frames - cursor
-                samples = source.read(to_read, dtype='float32', always_2d=True)
-                n_frames = len(samples)
-                chunk = chunk_dir / 'input.flac'
-                separated = chunk_dir / 'vocals.wav'
-                sf.write(chunk, samples, sr, subtype='PCM_24')
-                del samples
-                out = process_chunk(chunk, separated, n_frames, sr)
-                chunk.unlink(missing_ok=True)
+                n_frames = min(chunk_frames, total_frames - cursor)
+                if total_frames - (cursor + n_frames) < overlap_frames + sr:
+                    n_frames = total_frames - cursor
+                is_last = (cursor + n_frames) >= total_frames
+                start = cursor
+                end = total_frames if is_last else cursor + n_frames - overlap_frames
+                out = process_chunk(start, n_frames, end)
+                chunk_file.unlink(missing_ok=True)
                 separated.unlink(missing_ok=True)
 
-                is_last = (cursor + n_frames) >= total_frames
+                mixed_start = start + (end - start) * 98 // 100
+                _report(1000 * mixed_start // total_frames, 'Mixing separated vocals' if pending_tail is not None else 'Writing separated vocals')
                 if pending_tail is None:
                     if is_last:
                         target.write(out)
@@ -239,6 +352,7 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
                     prev_mid = pending_tail[guard_frames:guard_frames + blend_frames]
                     curr_mid = out[guard_frames:guard_frames + blend_frames]
                     target.write((1.0 - alpha) * prev_mid + alpha * curr_mid)
+                    del prev_mid, curr_mid
                     target.write(out[guard_frames + blend_frames:overlap_frames])
                     if is_last:
                         target.write(out[overlap_frames:])
@@ -246,10 +360,12 @@ def isolate(audio, folder, profile, model_dir, device, model_name):
                     else:
                         target.write(out[overlap_frames:-overlap_frames])
                         pending_tail = out[-overlap_frames:].copy()
+                del out
                 if is_last:
                     break
                 cursor += step_frames
 
+    _report(1000, 'Separated audio written')
     return result, {
         'profile': profile,
         'model': model_name,
@@ -317,7 +433,6 @@ def short_directory(parent, cleanup, handles, allowed):
 def run_with_short_image(runtime, arguments, accelerator):
     from contextlib import ExitStack
     import shutil
-    import subprocess
     import tempfile
 
     base = Path(native_path(sys.base_prefix))

@@ -16,7 +16,7 @@ Hephaestus Fansubber adds seven tools for typesetting, timing and muxing to Aegi
 
 ## Install
 
-1. On Windows 10 or 11 x64, download `hephaestus.exe` from the [Windows release](https://github.com/Kiterowx/Fansub-Automatons/releases/tag/v2.0.0) and close Aegisub.
+1. On Windows 10 or 11 x64, download `hephaestus.exe` from the [Windows release](https://github.com/Kiterowx/Fansub-Automatons/releases/latest) and close Aegisub.
 2. Run the installer and choose **Install all**, or select individual tools. The installer shows the estimated download size. It downloads the selected components into the installation folder.
 3. Choose **Open Aegisub**. The tools appear under **Automation → Hephaestus Fansubber → Automata**.
 
@@ -48,7 +48,7 @@ In Mask, choose **Magnetic lasso** and click along an edge to place anchors. Pre
 
 In Motion, drag the handles or choose **Pick four corners** and click around the sign. Right-click to undo the last point. In Blur, **Sample X (ASS)** and **Sample Y (ASS)** use the subtitle resolution.
 
-Muxing reads the current subtitle events, including unsaved edits. Save changes to embedded fonts or graphics before muxing. To use only the chapters from another MKV, add the file, clear its track checkboxes and select it under **Chapters**. Choose **Muxing → Tagged release** to set the release group, title, track languages and chapters.
+Muxing reads the current subtitle events, including unsaved edits. Save changes to embedded fonts or graphics before muxing. To use only the chapters from another MKV, add the file, clear its track checkboxes and select it under **Chapters**. In **Muxing → Tagged release**, enter a release group or choose a saved one. A successful mux saves the group for next time.
 
 Timing uses SCXvid for keyframe export. Vocal separation runs in its own Python and PyTorch environment. The fast profile uses MDX-Net and the quality profile uses BS-RoFormer. Speech detection runs on the CPU. Mask can also use CUDA or DirectML when available. With a compatible NVIDIA driver, the installer downloads the CUDA libraries for the selected tools. Use `install --device cpu` for a CPU installation.
 

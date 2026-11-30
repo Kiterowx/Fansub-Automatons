@@ -1,4 +1,4 @@
-use crate::vad::Voice;
+use crate::{progress::{Progress, ffmpeg_stderr}, vad::Voice};
 #[path = "spectrum.rs"]
 mod spectrum;
 use memmap2::Mmap;
@@ -20,11 +20,11 @@ struct Audio {
 }
 
 impl Audio {
-    fn open(media: &Path, ffmpeg: &Path, folder: &Path, stream: u32) -> Result<Self> {
+    fn open(media: &Path, ffmpeg: &Path, folder: &Path, stream: u32, progress: &mut Progress, duration: Option<u64>) -> Result<Self> {
         let pcm = tempfile::tempfile_in(folder)?;
-        let result = Command::new(ffmpeg)
+        let mut child = Command::new(ffmpeg)
             .creation_flags(0x08000000)
-            .args(["-hide_banner", "-nostdin", "-v", "error", "-i"])
+            .args(["-hide_banner", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:2", "-i"])
             .arg(media)
             .args([
                 "-map",
@@ -42,10 +42,14 @@ impl Audio {
             ])
             .stdout(pcm.try_clone()?)
             .stderr(Stdio::piped())
-            .spawn()?
-            .wait_with_output()?;
-        if !result.status.success() {
-            return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
+            .spawn()?;
+        let diagnostics = ffmpeg_stderr(child.stderr.take().unwrap(), |us| {
+            progress.media("Decoding timing audio", 85, 87, us, duration);
+        });
+        let status = child.wait()?;
+        let diagnostics = diagnostics?;
+        if !status.success() {
+            return Err(format!("FFmpeg ({status}): {diagnostics}").into());
         }
         let bytes = pcm.metadata()?.len();
         if bytes < 2 || bytes % 2 != 0 {
@@ -91,7 +95,7 @@ impl Audio {
     }
 }
 
-fn write_silence(audio: &Audio, stage: &Path, stem: &str) -> Result<()> {
+fn write_silence(audio: &Audio, stage: &Path, stem: &str, progress: &mut Progress) -> Result<()> {
     let mut peaks = Vec::new();
     for start in (0..audio.len()).step_by(80) {
         peaks.push(
@@ -99,6 +103,7 @@ fn write_silence(audio: &Audio, stage: &Path, stem: &str) -> Result<()> {
                 .map(|i| audio.sample(i).abs())
                 .fold(0., f32::max),
         );
+        progress.samples("Detecting silence", 87, 88, (start + 80).min(audio.len()), audio.len());
     }
     for db in [30, 40, 50] {
         let mut out = BufWriter::new(File::create(
@@ -131,7 +136,7 @@ fn write_silence(audio: &Audio, stage: &Path, stem: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_envelope(audio: &Audio, path: &Path) -> Result<()> {
+fn write_envelope(audio: &Audio, path: &Path, progress: &mut Progress) -> Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
     for start in (0..audio.len()).step_by(320) {
         let end = (start + 320).min(audio.len());
@@ -146,14 +151,17 @@ fn write_envelope(audio: &Audio, path: &Path) -> Result<()> {
             "{t:.6},{:.6}",
             20. * (mean + 1e-24).sqrt().max(1e-6).log10()
         )?;
+        progress.samples("Writing the timing envelope", 93, 94, end, audio.len());
     }
     out.flush()?;
     Ok(())
 }
 
-fn write_vad(audio: &Audio, home: &Path, dest: &Path) -> Result<()> {
+fn write_vad(audio: &Audio, home: &Path, dest: &Path, progress: &mut Progress) -> Result<()> {
     let mut model = Voice::load(home)?;
-    let segments = model.normalized_intervals(audio.len(), |i| audio.sample(i), 0)?;
+    let segments = model.normalized_intervals(audio.len(), |i| audio.sample(i), 0, |done| {
+        progress.samples("Detecting speech", 88, 91, done, audio.len());
+    })?;
     let mut out = BufWriter::new(File::create(dest)?);
     out.write_all(b"start_ms\tend_ms\r\n")?;
     let fft = FftPlanner::new().plan_fft_forward(256);
@@ -192,7 +200,7 @@ fn write_vad(audio: &Audio, home: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn mel(audio: &Audio, emit: impl FnMut([f32; 40])) {
+fn mel(audio: &Audio, emit: impl FnMut(usize, [f32; 40])) {
     let hz = |m: f64| {
         if m < 15. {
             m * 200. / 3.
@@ -227,7 +235,7 @@ fn mel(audio: &Audio, emit: impl FnMut([f32; 40])) {
         }
         fft.process_with_scratch(&mut data, &mut scratch);
         let power: [f32; 257] = std::array::from_fn(|i| data[i].norm_sqr());
-        emit(std::array::from_fn(|k| {
+        emit(center, std::array::from_fn(|k| {
             let v = filters[k].iter().map(|&(i, w)| w * power[i]).sum::<f32>();
             10. * v.max(1e-10).log10()
         }));
@@ -282,13 +290,16 @@ fn events(mut envelope: Vec<f32>, onset: bool) -> Vec<(usize, bool, f32)> {
     result
 }
 
-fn write_flux(audio: &Audio, path: &Path) -> Result<()> {
+fn write_flux(audio: &Audio, path: &Path, progress: &mut Progress) -> Result<()> {
     let mut loud = f32::NEG_INFINITY;
-    mel(audio, |row| loud = row.into_iter().fold(loud, f32::max));
+    mel(audio, |center, row| {
+        loud = row.into_iter().fold(loud, f32::max);
+        progress.samples("Measuring spectral levels", 91, 92, center, audio.len());
+    });
     let mut last: Option<[f32; 40]> = None;
     let mut on = Vec::new();
     let mut off = Vec::new();
-    mel(audio, |row| {
+    mel(audio, |center, row| {
         let row = row.map(|v| v.max(loud - 80.));
         let (mut a, mut b) = (0., 0.);
         if let Some(prev) = last {
@@ -301,6 +312,7 @@ fn write_flux(audio: &Audio, path: &Path) -> Result<()> {
         last = Some(row);
         on.push(a / 40.);
         off.push(b / 40.);
+        progress.samples("Detecting spectral changes", 92, 93, center, audio.len());
     });
     let mut peaks = events(on, true);
     peaks.extend(events(off, false));
@@ -329,14 +341,19 @@ pub(super) fn write(
     ffmpeg: &Path,
     stream: u32,
     operation: &str,
+    progress: &mut Progress,
+    duration: Option<u64>,
 ) -> Result<Vec<PathBuf>> {
-    let audio = Audio::open(source, ffmpeg, stage, stream)?;
+    progress.update(85, "Decoding timing audio");
+    let audio = Audio::open(source, ffmpeg, stage, stream, progress, duration)?;
     let path = |suffix| stage.join(format!("{stem}{suffix}"));
     let mut files = Vec::new();
     if matches!(operation, "retimes" | "signals" | "all") {
-        write_silence(&audio, stage, stem)?;
-        write_vad(&audio, home, &path("_Retimes_vad.tsv"))?;
-        write_flux(&audio, &path("_Retimes_flux.tsv"))?;
+        progress.update(87, "Detecting silence");
+        write_silence(&audio, stage, stem, progress)?;
+        progress.update(88, "Detecting speech");
+        write_vad(&audio, home, &path("_Retimes_vad.tsv"), progress)?;
+        write_flux(&audio, &path("_Retimes_flux.tsv"), progress)?;
         files.extend(
             [
                 "_Retimes_30.txt",
@@ -350,7 +367,8 @@ pub(super) fn write(
     }
     if matches!(operation, "envelope" | "signals" | "all") {
         let output = path("_envelope.tsv");
-        write_envelope(&audio, &output)?;
+        progress.update(93, "Writing the timing envelope");
+        write_envelope(&audio, &output, progress)?;
         files.push(output);
     }
     if operation == "spectral" {

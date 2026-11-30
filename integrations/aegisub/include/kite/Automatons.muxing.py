@@ -123,10 +123,14 @@ def inspect_project(request, tools):
                 answers = {k: v for k, v in saved["answers"].items() if isinstance(v, str)}
                 break
     credit = request.get("credit") or answers.get("property:Original Script", "")
-    group = answers.get("group") or next((g for g, full in engine.GROUPS.items() if full.casefold() == credit.casefold()), "")
-    if engine.GROUPS and group not in engine.GROUPS:
-        group = next((g for g in engine.GROUPS if any(p.stem.casefold().startswith(f"[{g}]".casefold()) for p in names)), "")
-    if not group and not engine.GROUPS:
+    last_group = (request.get("last_group") or "").strip()
+    groups = list(engine.GROUPS)
+    if last_group and last_group not in groups:
+        groups.append(last_group)
+    group = answers.get("group", "").strip() or next((g for g, full in engine.GROUPS.items() if full.casefold() == credit.casefold()), "")
+    if not group:
+        group = last_group or next((g for g in engine.GROUPS if any(p.stem.casefold().startswith(f"[{g}]".casefold()) for p in names)), "")
+    if not group:
         group = next((match[1].strip() for p in names if (match := re.match(r"^\[([^\]]+)\]", p.stem))), "")
     sub_lang = next((value for value in (request.get("sub_lang"), answers.get("sub_lang"))
                      if value and langcodes.tag_is_valid(value.strip())), "und")
@@ -134,7 +138,7 @@ def inspect_project(request, tools):
     previous = video.parent / "_KiteMux" / "finales"
     output = previous if answers and previous.is_dir() else video.parent / "releases"
     return {"videos": vs, "audios": aus, "audio_languages": {str(t["id"]): language(t) for t in aus},
-            "series": series, "episode": episode, "credit": credit, "group": group, "groups": list(engine.GROUPS), "bd": bd,
+            "series": series, "episode": episode, "credit": credit, "group": group, "groups": groups, "bd": bd,
             "font_dirs": answers.get("font_dirs", ""), "sub_lang": langcodes.standardize_tag(sub_lang.strip()),
             "chapter": str(xml[0]) if len(xml) == 1 else "", "has_embedded_chapters": has_embedded_chapters(vi),
             "stamp": stamps([video, audio]), "output": str(output)}
@@ -433,8 +437,10 @@ def mux_locked(req, tools):
         raise ValueError("Check the title and credit.")
     title = f"{series} - {engine.padded(episode)}" if episode else series
     group = req["group"].strip()
-    if not group or re.search(r'[<>:"/\\|?*\[\]\x00-\x1f]', group) or (engine.GROUPS and group not in engine.GROUPS):
-        raise ValueError("Enter a valid release group tag.")
+    if not group:
+        raise ValueError("Enter a release group.")
+    if re.search(r'[<>:"/\\|?*\[\]\x00-\x1f]', group):
+        raise ValueError('Remove control characters and any of [ ] < > : " / \\ | ? * from the release group.')
     req["group"] = group
     chapter = Path(req["chapter"]).resolve(strict=True) if req["chapter"] else None
     if chapter:

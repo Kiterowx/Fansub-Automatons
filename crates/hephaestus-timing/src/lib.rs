@@ -1,4 +1,5 @@
 mod export;
+mod progress;
 mod signals;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use serde::{Deserialize, Serialize};
@@ -333,11 +334,8 @@ pub fn check_voice(home: &Path) -> Result<(), String> {
 pub fn check_vocal_runtime(home: &Path) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
 
-    let python = [Some(home.join("providers/separator")), hephaestus_ort::resource("providers/separator")]
-        .into_iter().flatten().find_map(|root| {
-            ["python.exe", "Scripts/python.exe", "runtime/python.exe", "runtime/Scripts/python.exe"]
-                .iter().map(|path| root.join(path)).find(|path| path.is_file())
-        }).ok_or("Cannot locate the vocal separation runtime.")?;
+    let (_, python) = export::separator_runtime(None, Some(home))
+        .ok_or("Cannot locate the vocal separation runtime.")?;
     let result = export::python_command(&python)?
         .creation_flags(0x08000000)
         .args(["-I", "-B", "--version"])
@@ -350,16 +348,26 @@ pub fn check_vocal_runtime(home: &Path) -> Result<String, String> {
 }
 
 pub fn run(args: &[OsString]) -> Result<(), String> {
-    let usage = "hephaestus timing --request INPUT --output OUTPUT\nFields: audio, lines [{id,start_ms,end_ms,text}], keyframes (ms), optional stream, ffmpeg, vocals and home (Silero VAD installation).\nExports use operation (waveform, keyframes, signals, isolate or all), source and output.\nFor vocals select profile (quality or fast), format (wav or opus), device, and optional separator and model_dir folders.";
+    let usage = "hephaestus timing --request INPUT --output OUTPUT [--progress]\nFields: audio, lines [{id,start_ms,end_ms,text}], keyframes (ms), optional stream, ffmpeg, vocals and home (Silero VAD installation).\nExports use operation (waveform, keyframes, signals, isolate or all), source and output.\nFor vocals select profile (quality or fast), format (wav or opus), device, and optional separator and model_dir folders. Add --progress to write vocal export progress to stderr.";
     match args {
         [h] if h == "--help" => {
             println!("{usage}");
             Ok(())
         }
-        [f, p, g, o] if f == "--request" && g == "--output" => {
+        [f, p, g, o, options @ ..] if f == "--request" && g == "--output" && (options.is_empty() || matches!(options, [flag] if flag == "--progress")) => {
             let p = Path::new(p);
             let raw:serde_json::Value=serde_json::from_reader(File::open(p).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-            if raw.get("operation").is_some(){let result=export::run(raw,p.parent().unwrap_or(Path::new(".")))?;return fs::write(o,result.to_string()).map_err(|e|e.to_string());}
+            if raw.get("operation").is_some() {
+                let mut progress = if !options.is_empty() && matches!(raw["operation"].as_str(), Some("isolate" | "all")) {
+                    progress::Progress::new(std::io::stderr())
+                } else {
+                    progress::Progress::default()
+                };
+                let result = export::run(raw, p.parent().unwrap_or(Path::new(".")), &mut progress)?;
+                fs::write(o, result.to_string()).map_err(|e| e.to_string())?;
+                if !result.is_null() { progress.complete(); }
+                return Ok(());
+            }
             let mut r: Request = serde_json::from_value(raw)
                 .map_err(|e| e.to_string())?;
             if let Some(base) = p.parent() {
@@ -387,6 +395,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
                 .write(true)
                 .open(p)
                 .map_err(|e| e.to_string())?;
+            let mut progress = progress::Progress::default();
             let result = (|| {
                 let mut buf = Vec::new();
                 BufReader::new(&file)
@@ -397,7 +406,14 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
                     return Err("Timing request is too large.".into());
                 }
                 let raw:serde_json::Value=serde_json::from_slice(&buf).map_err(|e|e.to_string())?;
-                if raw.get("operation").is_some(){return export::run(raw,Path::new("."));}
+                if let Some(operation) = raw.get("operation") {
+                    if matches!(operation.as_str(), Some("isolate" | "all")) {
+                        if let Ok(pipe) = File::options().write(true).open(format!("{}-progress", p.to_string_lossy())) {
+                            progress = progress::Progress::new(pipe);
+                        }
+                    }
+                    return export::run(raw, Path::new("."), &mut progress);
+                }
                 let mut r: Request = serde_json::from_value(raw).map_err(|e| e.to_string())?;
                 let scenes = r.review()?;
                 ui::edit(r, scenes)
@@ -407,6 +423,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
                 Err(e) => e.clone(),
             };
             file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            if result.as_ref().is_ok_and(|value| !value.is_null()) { progress.complete(); }
             result.map(|_| ())
         }
         _ => Err(usage.into()),
