@@ -142,7 +142,7 @@ fn compose(
             hearing_impaired: Some(r.hearing_impaired),
         })
         .collect();
-    package_request(
+    let warning = package_request(
         Request {
             tracks,
             chapters: project.chapters,
@@ -159,7 +159,7 @@ fn compose(
             .filter(|path| super::is_ass(path))
             .map(|path| (snapshot.as_path(), path)),
     )?;
-    Ok(json!({"path":project.output}))
+    Ok(json!({"path":project.output,"warning":warning}))
 }
 
 #[cfg(windows)]

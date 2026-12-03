@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 mod options;
@@ -202,16 +203,30 @@ impl Source {
                 return Ok(result);
             }
         }
-        pixel_lines(&self.image, request.x, request.y)
+        pixel_lines(&self.image, request.x, request.y, &mut |_| Ok(()))
     }
 }
 
 pub fn pixels_to_ass(image: RgbaImage, x: f64, y: f64) -> Result<Vec<String>, String> {
-    dimensions(image.width(), image.height(), 40_000_000)?;
-    Ok(pixel_lines(&image, x, y)?.lines)
+    pixels_to_ass_with(image, x, y, &mut |_| Ok(()))
 }
 
-fn pixel_lines(image: &RgbaImage, x: f64, y: f64) -> Result<ResultLines, String> {
+pub fn pixels_to_ass_with(
+    image: RgbaImage,
+    x: f64,
+    y: f64,
+    row: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    dimensions(image.width(), image.height(), 40_000_000)?;
+    Ok(pixel_lines(&image, x, y, row)?.lines)
+}
+
+fn pixel_lines(
+    image: &RgbaImage,
+    x: f64,
+    y: f64,
+    row: &mut dyn FnMut(u32) -> Result<(), String>,
+) -> Result<ResultLines, String> {
     dimensions(image.width(), image.height(), 250_000_000)?;
     if !x.is_finite() || !y.is_finite() {
         return Err("Invalid drawing position.".into());
@@ -228,6 +243,7 @@ fn pixel_lines(image: &RgbaImage, x: f64, y: f64) -> Result<ResultLines, String>
     let mut geometry_bytes = 0;
     let mut open = BTreeMap::new();
     for y in 0..=image.height() {
+        row(y)?;
         let mut next = BTreeMap::new();
         let mut x = 0;
         while y < image.height() && x < image.width() {
@@ -475,36 +491,55 @@ impl Request {
     }
     fn converted(
         &self,
-        first: &mut ResultLines,
-        current: impl Fn() -> bool,
+        mut previews: BTreeMap<usize, Arc<ResultLines>>,
+        current: impl Fn(usize) -> bool,
     ) -> Result<serde_json::Value, String> {
-        let mut response = if self.sequence.is_empty() {
-            serde_json::to_value(first).map_err(|e| e.to_string())?
-        } else {
-            let mut lines = first.lines.len();
-            let mut frames = vec![Vec::new()];
-            let mut bytes = first.bytes;
-            let mut request = self.clone();
-            request.sequence.clear();
-            for path in &self.sequence {
-                if !current() {
-                    return Err("Conversion cancelled.".into());
-                }
-                request.source = path.clone();
-                let result = Source::open(&request)?.trace(&request)?;
-                bytes += result.bytes;
-                lines += result.lines.len();
-                if lines > 500_000 {
-                    return Err("Sequence exceeds 500,000 ASS lines.".into());
-                }
-                if bytes > MAX_BYTES {
-                    return Err("Sequence exceeds 100 million bytes of ASS output.".into());
-                }
-                frames.push(result.lines);
+        let mut frames = Vec::new();
+        let mut lines = 0;
+        let mut bytes = 0;
+        let mut response = serde_json::Value::Null;
+        let mut request = self.clone();
+        request.sequence.clear();
+        for (index, path) in std::iter::once(&self.source)
+            .chain(&self.sequence)
+            .enumerate()
+        {
+            if !current(index) {
+                return Err("Conversion cancelled.".into());
             }
-            frames[0] = std::mem::take(&mut first.lines);
-            serde_json::json!({"frames":frames,"bytes":bytes})
-        };
+            let result = match previews.remove(&index) {
+                Some(result) => result,
+                None => {
+                    request.source.clone_from(path);
+                    Arc::new(Source::open(&request)?.trace(&request)?)
+                }
+            };
+            if self.sequence.is_empty() {
+                response = serde_json::to_value(result.as_ref()).map_err(|e| e.to_string())?;
+                break;
+            }
+            bytes += result.bytes;
+            lines += result.lines.len();
+            if lines > 500_000 {
+                return Err("Sequence exceeds 500,000 ASS lines.".into());
+            }
+            if bytes > MAX_BYTES {
+                return Err("Sequence exceeds 100 million bytes of ASS output.".into());
+            }
+            let frame = Arc::try_unwrap(result)
+                .map(|r| r.lines)
+                .unwrap_or_else(|r| r.lines.clone());
+            frames.push(serde_json::Value::Array(
+                frame.into_iter().map(serde_json::Value::String).collect(),
+            ));
+        }
+        if !current(self.sequence.len() + 1) {
+            return Err("Conversion cancelled.".into());
+        }
+        if !self.sequence.is_empty() {
+            response = serde_json::json!({"bytes":bytes});
+            response["frames"] = serde_json::Value::Array(frames);
+        }
         if self.advanced {
             response["options"] = serde_json::json!(self.options);
         }
@@ -531,8 +566,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
                     *path = parent.join(&*path);
                 }
             }
-            let mut first = Source::open(&request)?.trace(&request)?;
-            let result = request.converted(&mut first, || true)?;
+            let result = request.converted(BTreeMap::new(), |_| true)?;
             let destination = Path::new(destination);
             let parent = destination
                 .parent()

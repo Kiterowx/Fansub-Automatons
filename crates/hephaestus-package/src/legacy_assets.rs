@@ -21,8 +21,19 @@ pub(super) fn published_script(path: &str, bytes: &[u8]) -> bool {
         return false;
     }
     let hash = hex::encode(ring::digest::digest(&SHA256, bytes));
-    if name == "include/kite/MotionEngine.lua"
-        && hash == "25cbd86e54706e1a5e666a7b8b77f0cea6359d7af7fd43487f443e8d6ef1d3a9" {
+    if matches!(
+        (name, hash.as_str()),
+        (
+            "include/kite/MotionEngine.lua",
+            "25cbd86e54706e1a5e666a7b8b77f0cea6359d7af7fd43487f443e8d6ef1d3a9"
+        ) | (
+            "autoload/kite.Hephaestus.lua",
+            "4fbfd43074c6047e1708fee0b18464b3f9357b864d97abee43a6094379a64ba3"
+        ) | (
+            "include/kite/Automatons.lua",
+            "742a9ae450f9c9eff443b83f7e00550b4419799b98c3efc8bcc8e5d799be7e0f"
+        )
+    ) {
         return true;
     }
     let key = format!("integrations/aegisub/{name}");

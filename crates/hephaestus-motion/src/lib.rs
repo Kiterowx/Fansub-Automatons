@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tracker::{Map, Point, Quad};
@@ -47,7 +47,6 @@ struct Session {
     source: Source,
     request: Request,
     size: [u32; 2],
-    processor: Mutex<Option<String>>,
 }
 
 enum Source {
@@ -86,6 +85,25 @@ struct Row {
     corners: Quad,
     inliers: usize,
     rmse: f64,
+}
+
+struct Tracking {
+    selection: Selection,
+    device: Option<String>,
+    measured: Arc<[Option<Row>]>,
+    rows: Result<Arc<Vec<Row>>, String>,
+}
+
+fn extent(keys: &BTreeMap<usize, Quad>, index: usize, count: usize) -> [usize; 2] {
+    let first = keys
+        .range(..index)
+        .next_back()
+        .map_or(0, |(&i, _)| (i + index) / 2 + 1);
+    let last = keys
+        .range(index + 1..)
+        .next()
+        .map_or(count - 1, |(&i, _)| (i + index) / 2);
+    [first, last]
 }
 
 fn center(quad: Quad) -> Point {
@@ -217,22 +235,85 @@ impl Session {
             size: movie.size,
             source: Source::Video(Mutex::new(movie)),
             request,
-            processor: Mutex::new(None),
         })
     }
 
-    fn track(&self, params: &Selection, cancelled: &AtomicBool) -> Result<Vec<Row>, String> {
+    fn track(
+        &self,
+        params: &Selection,
+        previous: Option<&Tracking>,
+        cancelled: &AtomicBool,
+        done: &AtomicUsize,
+    ) -> Result<Tracking, String> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Tracking canceled.".into());
+        }
         let device = self.request.device.as_deref().unwrap_or("auto");
-        let mut gpu = match device {
+        let previous = previous.filter(|p| {
+            p.selection.planar == params.planar && p.selection.exclude == params.exclude
+        });
+        if let Some(old) = previous.filter(|p| p.selection.keys == params.keys) {
+            let rows = if params.stability == old.selection.stability {
+                old.rows.clone()
+            } else {
+                self.finish(&old.measured, params).map(Arc::new)
+            };
+            done.store(old.measured.len(), Ordering::Relaxed);
+            return Ok(Tracking {
+                selection: params.clone(),
+                device: old.device.clone(),
+                measured: old.measured.clone(),
+                rows,
+            });
+        }
+        let gpu = match device {
             "cpu" | "directml" => None,
             "cuda" => Some(cuda::Cuda::new(self.size)?),
+            "auto" if previous.is_some_and(|p| p.device.is_none()) => None,
             "auto" => cuda::Cuda::new(self.size).ok(),
             other => return Err(format!("Unknown Motion device: {other}")),
         };
+        self.measure(params, previous, cancelled, done, gpu)
+    }
+
+    fn measure(
+        &self,
+        params: &Selection,
+        previous: Option<&Tracking>,
+        cancelled: &AtomicBool,
+        done: &AtomicUsize,
+        mut gpu: Option<cuda::Cuda>,
+    ) -> Result<Tracking, String> {
+        done.store(0, Ordering::Relaxed);
+        let device = gpu.as_ref().map(|g| g.name.clone());
+        let previous = previous.filter(|p| p.device == device);
         let count = self.request.centers_ms.len();
-        let keys: Vec<_> = params.keys.iter().map(|(&i, &q)| (i, q)).collect();
         let mut results = vec![None; count];
-        for (k, &(index, quad)) in keys.iter().enumerate() {
+        for (&index, &quad) in &params.keys {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("Tracking canceled.".into());
+            }
+            let [left, right] = extent(&params.keys, index, count);
+            let mut reuse_left = index == left;
+            let mut reuse_right = index == right;
+            if let Some(old) = previous.filter(|p| p.selection.keys.get(&index) == Some(&quad)) {
+                let [old_left, old_right] = extent(&old.selection.keys, index, count);
+                reuse_left = left >= old_left;
+                reuse_right = right <= old_right;
+                if reuse_left {
+                    results[left..=index].copy_from_slice(&old.measured[left..=index]);
+                }
+                if reuse_right {
+                    results[index..=right].copy_from_slice(&old.measured[index..=right]);
+                }
+                let reused = usize::from(reuse_left && reuse_right)
+                    + usize::from(reuse_left) * (index - left)
+                    + usize::from(reuse_right) * (right - index);
+                done.fetch_add(reused, Ordering::Relaxed);
+                if reuse_left && reuse_right {
+                    continue;
+                }
+            }
             if !tracker::valid_region(quad, self.size) {
                 return Err("Select four corners in order inside the frame, enclosing at least 64 square pixels.".into());
             }
@@ -240,10 +321,11 @@ impl Session {
             if let Some(engine) = &gpu
                 && let Err(error) = engine.set_reference(&reference[0])
             {
-                if device != "auto" {
-                    return Err(error);
+                if self.request.device.as_deref().unwrap_or("auto") == "auto" {
+                    drop(gpu);
+                    return self.measure(params, None, cancelled, done, None);
                 }
-                gpu = None;
+                return Err(error);
             }
             let points = tracker::features(&reference[0], quad, params.exclude)?;
             results[index] = Some(Row {
@@ -251,16 +333,14 @@ impl Session {
                 inliers: points.len(),
                 rmse: 0.,
             });
-            let left = if k == 0 {
-                0
-            } else {
-                (keys[k - 1].0 + index) / 2 + 1
-            };
-            let right = keys
-                .get(k + 1)
-                .map_or(count - 1, |(next, _)| (index + next) / 2);
-            for reverse in [true, false] {
-                let distance = if reverse { index - left } else { right - index };
+            done.fetch_add(1, Ordering::Relaxed);
+            for (reverse, distance, reused) in [
+                (true, index - left, reuse_left),
+                (false, right - index, reuse_right),
+            ] {
+                if reused {
+                    continue;
+                }
                 let mut prior = Map::IDENTITY;
                 for step in 1..=distance {
                     if cancelled.load(Ordering::Relaxed) {
@@ -268,9 +348,10 @@ impl Session {
                     }
                     let i = if reverse { index - step } else { index + step };
                     let current = self.levels(i)?;
-                    let Some(track) =
-                        tracker::measure(&reference, &current, &points, prior, params.planar)
-                    else {
+                    let measured =
+                        tracker::measure(&reference, &current, &points, prior, params.planar);
+                    done.fetch_add(1, Ordering::Relaxed);
+                    let Some(track) = measured else {
                         continue;
                     };
                     let refined = gpu
@@ -278,17 +359,20 @@ impl Session {
                         .map(|engine| engine.refine(&current[0], &points, track, params.planar));
                     let track = match refined {
                         Some(Ok(result)) => result,
-                        Some(Err(error)) if device != "auto" => return Err(error),
-                        _ => {
-                            gpu = None;
-                            tracker::refine_cpu(
-                                &reference[0],
-                                &current[0],
-                                &points,
-                                track,
-                                params.planar,
-                            )
+                        Some(Err(error)) => {
+                            if self.request.device.as_deref().unwrap_or("auto") == "auto" {
+                                drop(gpu);
+                                return self.measure(params, None, cancelled, done, None);
+                            }
+                            return Err(error);
                         }
+                        None => tracker::refine_cpu(
+                            &reference[0],
+                            &current[0],
+                            &points,
+                            track,
+                            params.planar,
+                        ),
                     };
                     let corners = quad.map(|p| track.map.point(p));
                     if !tracker::valid_quad(corners) {
@@ -303,6 +387,18 @@ impl Session {
                 }
             }
         }
+        let rows = self.finish(&results, params).map(Arc::new);
+        Ok(Tracking {
+            selection: params.clone(),
+            device,
+            measured: results.into(),
+            rows,
+        })
+    }
+
+    fn finish(&self, measured: &[Option<Row>], params: &Selection) -> Result<Vec<Row>, String> {
+        let mut results = measured.to_vec();
+        let count = results.len();
         let mut i = 0;
         while i < count {
             if results[i].is_some() {
@@ -339,12 +435,13 @@ impl Session {
         }
         let mut rows: Vec<_> = results.into_iter().map(Option::unwrap).collect();
         stabilize(&mut rows, params.keys[&self.request.reference], params);
-        *self.processor.lock().map_err(|e| e.to_string())? = gpu.as_ref().map(|g| g.name.clone());
         Ok(rows)
     }
 
-    fn record(&self, rows: &[Row], selection: &Selection) -> Result<Value, String> {
-        let gpu = self.processor.lock().map_err(|e| e.to_string())?;
+    fn record(&self, track: &Tracking, name: &str) -> Result<Value, String> {
+        let rows = track.rows.as_ref().map_err(Clone::clone)?;
+        let selection = &track.selection;
+        let gpu = &track.device;
         let planar = selection.planar;
         let r = &self.request;
         let [w, h] = self.size;
@@ -407,7 +504,7 @@ impl Session {
             occluded.push([start + 1, i]);
         }
         Ok(
-            json!({"version":1,"status":"ok","name":if selection.name.trim().is_empty() {"Motion"} else {selection.name.trim()},"stability_px":if planar {0.} else {selection.stability},"start_frame":r.start_frame,"count":rows.len(),"reference":r.reference,
+            json!({"version":1,"status":"ok","name":if name.trim().is_empty() {"Motion"} else {name.trim()},"stability_px":if planar {0.} else {selection.stability},"start_frame":r.start_frame,"count":rows.len(),"reference":r.reference,
                 "width":w,"height":h,"fps":r.fps,"quad":base,"ae":ae,"pts_ms":r.centers_ms,"model":if planar{"perspective"}else{"transform"},
                 "source":{"name":r.video.file_name().unwrap_or_default().to_string_lossy(),"size":r.video.metadata().map_err(|e|e.to_string())?.len()},
                 "settings":{"planar":planar,"stability":selection.stability},
@@ -444,10 +541,13 @@ fn fixed(session: &Session, quad: Quad) -> Result<Value, String> {
         name: session.request.name.clone(),
         exclude: session.request.exclude,
     };
-    session.record(
-        &session.track(&selection, &AtomicBool::new(false))?,
+    let result = session.track(
         &selection,
-    )
+        None,
+        &AtomicBool::new(false),
+        &AtomicUsize::new(0),
+    )?;
+    session.record(&result, &selection.name)
 }
 
 fn process(file: &mut File) -> Result<Value, String> {
@@ -466,7 +566,6 @@ fn process(file: &mut File) -> Result<Value, String> {
     let session = Arc::new(Session {
         source: Source::Aegisub(Mutex::new(file.try_clone().map_err(|e| e.to_string())?)),
         size,
-        processor: Mutex::new(None),
         request,
     });
     if let Some(quad) = session.request.quad {

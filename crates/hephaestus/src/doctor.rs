@@ -76,7 +76,13 @@ fn collect(home: &Path, module: &str, device: &str) -> Result<Value, String> {
     }
     let mut ready = true;
     for (name, check) in &mut checks {
-        let required = name != "Motion CUDA" || device == "cuda";
+        let required = match name.as_str() {
+            "Motion CUDA" => device == "cuda",
+            "Vocal separation runtime" => {
+                !hephaestus_package::installed_vocal_profiles(home).is_empty()
+            }
+            _ => true,
+        };
         check["required"] = json!(required);
         ready &= !required || check["ready"] == true;
     }

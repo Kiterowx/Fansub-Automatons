@@ -1,5 +1,5 @@
 use super::progress::{Progress, ffmpeg_stderr, run_child};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::os::windows::process::CommandExt;
 use std::{
@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 #[path = "task_ui.rs"]
 mod task_ui;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
     operation: String,
@@ -35,9 +35,11 @@ struct Export {
     overwrite: bool,
     #[serde(default)]
     interactive: bool,
+    #[serde(default)]
+    allow_profile_install: bool,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Span {
     start_ms: u64,
@@ -477,15 +479,7 @@ pub(super) fn separator_runtime(preferred: Option<&Path>, home: Option<&Path>) -
     })
 }
 
-fn separate(r: &Export, temp: &Path, ffmpeg: &Path, progress: &mut Progress, encode_start: u8) -> Result<PathBuf, String> {
-    let profile = r.profile.as_deref().unwrap_or("quality");
-    let device = match r.device.as_deref().unwrap_or("auto") {
-        "directml" => "cpu",
-        value => value,
-    };
-    if !matches!(profile, "quality" | "fast") || !matches!(device, "auto" | "cpu" | "cuda") {
-        return Err("Unsupported separation profile or device.".into());
-    }
+fn vocal_resources(r: &Export, profile: &str) -> Result<(PathBuf, PathBuf), String> {
     let (root, python) = separator_runtime(r.separator.as_deref(), r.home.as_deref())
         .ok_or("Install Timing to use vocal separation.")?;
     let model = [
@@ -503,9 +497,23 @@ fn separate(r: &Export, temp: &Path, ffmpeg: &Path, progress: &mut Progress, enc
         } else {
             ["mdx-net.onnx", "UVR-MDX-NET-Inst_HQ_5.onnx"]
         };
-        names.iter().any(|name| dir.join(name).is_file())
+        names.iter().map(|name| dir.join(name)).find(|path| path.is_file())
+            .is_some_and(|path| profile != "quality" || path.with_extension("yaml").is_file())
     })
     .ok_or("Install the vocal separation models for Timing.")?;
+    Ok((python, model))
+}
+
+fn separate(r: &Export, temp: &Path, ffmpeg: &Path, progress: &mut Progress, encode_start: u8) -> Result<PathBuf, String> {
+    let profile = r.profile.as_deref().unwrap_or("quality");
+    let device = match r.device.as_deref().unwrap_or("auto") {
+        "directml" => "cpu",
+        value => value,
+    };
+    if !matches!(profile, "quality" | "fast") || !matches!(device, "auto" | "cpu" | "cuda") {
+        return Err("Unsupported separation profile or device.".into());
+    }
+    let (python, model) = vocal_resources(r, profile)?;
     let input = temp.join("input.flac");
     progress.update(0, "Extracting audio");
     let duration = if progress.enabled() { media_duration_us(ffmpeg, &r.source, &format!("a:{}", r.stream)) } else { None };
@@ -608,6 +616,7 @@ fn group(r: &Export, progress: &mut Progress) -> Result<Value, String> {
     let mut video = r.video.as_deref();
     if video.is_none()
         && !r.interactive
+        && !r.allow_profile_install
         && r.operation == "all"
         && r.source
             .extension()
@@ -720,6 +729,11 @@ pub(super) fn run(input: Value, base: &Path, progress: &mut Progress) -> Result<
         ) {
             return Err("Unsupported interactive export.".into());
         }
+        if matches!(r.operation.as_str(), "isolate" | "all") && r.profile.is_none()
+            && vocal_resources(&r, "quality").is_err() && vocal_resources(&r, "fast").is_ok()
+        {
+            r.profile = Some("fast".into());
+        }
         let Some(selected) = task_ui::select(r)? else {
             return Ok(Value::Null);
         };
@@ -756,6 +770,13 @@ pub(super) fn run(input: Value, base: &Path, progress: &mut Progress) -> Result<
         r.operation.as_str(),
         "signals" | "retimes" | "spectral" | "envelope" | "isolate" | "all"
     ) {
+        if r.interactive && r.allow_profile_install && matches!(r.operation.as_str(), "isolate" | "all") {
+            let profile = r.profile.as_deref().unwrap_or("quality");
+            if matches!(profile, "quality" | "fast") && vocal_resources(&r, profile).is_err() {
+                r.interactive = false;
+                return Ok(json!({"install_vocal_profile": profile, "resume": r}));
+            }
+        }
         return group(&r, progress);
     }
     let parent = r.output.parent().ok_or("Invalid output path.")?;

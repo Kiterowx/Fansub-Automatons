@@ -37,12 +37,12 @@ pub(super) fn pending(releases: &Path, active: &str, previous: &Value) -> Vec<Va
         .filter_map(|state| {
             let id = release_id(state)?;
             let selection = state["selection"].as_str()?;
-            if id == active || id == selection || !hex_id(id) || !hex_id(selection)
+            if id == active || (id == selection && !state["vocal_profiles"].is_array()) || !hex_id(id) || !hex_id(selection)
                 || !releases.join(id).is_dir() {
                 return None;
             }
             Some(serde_json::json!({"release":id, "selection":selection, "modules":state["modules"],
-                "managed_host":state["managed_host"], "cuda":state["cuda"]}))
+                "vocal_profiles":state["vocal_profiles"], "managed_host":state["managed_host"], "cuda":state["cuda"]}))
         }).collect()
 }
 
@@ -56,7 +56,7 @@ fn selected(id: &str, stamp: &str, previous: &Value) -> Option<BTreeSet<String>>
                 == Some(
                     variant_id(
                         stamp,
-                        &modules,
+                        &crate::recorded_selection(state, &modules),
                         state["managed_host"].as_bool().unwrap_or(false),
                         state["cuda"].as_bool().unwrap_or(false),
                     )
@@ -68,18 +68,26 @@ fn selected(id: &str, stamp: &str, previous: &Value) -> Option<BTreeSet<String>>
         }
     }
     (1..1usize << MODULES.len()).find_map(|mask| {
-        let modules = MODULES
+        let modules: BTreeSet<String> = MODULES
             .iter()
             .enumerate()
             .filter(|(i, _)| mask & (1 << i) != 0)
             .map(|(_, m)| (*m).to_owned())
             .collect();
-        [false, true]
-            .iter()
-            .any(|host| {
-                [false, true]
-                    .iter()
-                    .any(|gpu| variant_id(stamp, &modules, *host, *gpu).is_ok_and(|v| v == id))
+        let voices = if modules.contains("timing") { 4 } else { 1 };
+        (0..voices)
+            .any(|bits| {
+                let mut keys = modules.clone();
+                for (i, profile) in crate::VOCAL_PROFILES.iter().enumerate() {
+                    if bits & (1 << i) != 0 {
+                        keys.insert(format!("+vocals-{profile}"));
+                    }
+                }
+                [false, true].into_iter().any(|host| {
+                    [false, true]
+                        .into_iter()
+                        .any(|gpu| variant_id(stamp, &keys, host, gpu).is_ok_and(|v| v == id))
+                })
             })
             .then_some(modules)
     })

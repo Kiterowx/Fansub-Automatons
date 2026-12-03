@@ -1,4 +1,4 @@
-use crate::{Models, resize};
+use crate::{Models, Progress, resize};
 use image::{GrayImage, Luma, Rgb, RgbImage};
 
 fn reflect(v: i32, n: u32) -> u32 {
@@ -64,6 +64,15 @@ pub fn restore(
     image: &RgbImage,
     mask: &GrayImage,
 ) -> Result<RgbImage, String> {
+    restore_with(models, image, mask, &Progress::default())
+}
+
+pub(crate) fn restore_with(
+    models: &mut Models,
+    image: &RgbImage,
+    mask: &GrayImage,
+    progress: &Progress,
+) -> Result<RgbImage, String> {
     if mask.dimensions() != image.dimensions() {
         return Err("Mask and image dimensions differ.".into());
     }
@@ -119,6 +128,9 @@ pub fn restore(
     let mut starts: Vec<_> = (0..long - size).step_by(step as usize).collect();
     starts.push(long - size);
     let mut accum = vec![[0.; 4]; (cw * ch) as usize];
+    progress.stage("Loading inpainting model", 0, true)?;
+    models.check(false)?;
+    progress.stage("Inpainting tiles", starts.len() as u64, true)?;
     for (index, &start) in starts.iter().enumerate() {
         let (x0, y0, tw, th) = if horizontal {
             (start, 0, size, ch)
@@ -148,7 +160,9 @@ pub fn restore(
             }
             pixel[3] += alpha;
         }
+        progress.step(index as u64 + 1)?;
     }
+    progress.stage("Blending inpainted area", u64::from(ch), false)?;
     let mut dest = image.clone();
     let mut weights = [0f32; 5];
     for (i, v) in weights.iter_mut().enumerate() {
@@ -159,6 +173,7 @@ pub fn restore(
         *v /= sum;
     }
     for y in 0..ch {
+        progress.step(u64::from(y))?;
         for x in 0..cw {
             let mut a = 1.;
             if raw.get_pixel(x, y)[0] == 0 {

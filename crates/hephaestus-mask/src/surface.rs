@@ -1,4 +1,5 @@
-use hephaestus_ass::contours::{pixel_contours, simplify_path};
+use crate::Progress;
+use hephaestus_ass::contours::{pixel_contours_with, try_simplify_path};
 use image::{GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage};
 use std::collections::VecDeque;
 
@@ -484,10 +485,23 @@ pub fn patch_lines(
     error: f64,
     bands: &[[u8; 3]],
 ) -> Result<Vec<String>, String> {
+    patch_lines_with(image, error, bands, &Progress::default())
+}
+
+pub(crate) fn patch_lines_with(
+    image: &RgbaImage,
+    error: f64,
+    bands: &[[u8; 3]],
+    progress: &Progress,
+) -> Result<Vec<String>, String> {
     use std::{collections::BTreeMap, fmt::Write};
     let mut colors: BTreeMap<[u8; 4], Vec<(u32, u32)>> = BTreeMap::new();
     let mut valid = GrayImage::new(image.width(), image.height());
+    progress.stage("Reading patch colors", u64::from(image.height()), false)?;
     for (x, y, p) in image.enumerate_pixels() {
+        if x == 0 {
+            progress.step(u64::from(y))?;
+        }
         if p[3] > 0 {
             colors.entry(p.0).or_default().push((x, y));
             valid[(x, y)][0] = 255;
@@ -509,14 +523,16 @@ pub fn patch_lines(
     }
     let mut lines = Vec::new();
     let mut bytes = 0;
-    for ([red, green, blue, a], pixels) in colors {
+    progress.stage("Tracing ASS patch", colors.len() as u64, false)?;
+    for (index, ([red, green, blue, a], pixels)) in colors.into_iter().enumerate() {
+        progress.step(index as u64)?;
         if !solid {
             local.fill(0);
             for &(x, y) in &pixels {
                 local[(x - l, y - t)][0] = 255;
             }
         }
-        let rings = pixel_contours(&local)?;
+        let rings = pixel_contours_with(&local, || progress.check())?;
         let mut text = format!(
             r"{{\an7\pos({l},{t})\fscx100\fscy100\bord0\shad0\1c&H{blue:02X}{green:02X}{red:02X}&\1a&H{:02X}&\p2}}",
             255 - a
@@ -532,7 +548,7 @@ pub fn patch_lines(
             if area < 1. {
                 continue;
             }
-            let poly = simplify_path(&pixels, error);
+            let poly = try_simplify_path(&pixels, error, || progress.check())?;
             let outline = if poly.len() >= 3 { poly } else { pixels };
             for (i, [x, y]) in outline.into_iter().enumerate() {
                 if i == 0 {
@@ -756,6 +772,15 @@ fn distance_in(mask: &GrayImage) -> Vec<f64> {
         .collect()
 }
 pub fn inside(frame: &RgbImage, guide: &GrayImage) -> Result<GrayImage, String> {
+    inside_with(frame, guide, &Progress::default())
+}
+
+pub(crate) fn inside_with(
+    frame: &RgbImage,
+    guide: &GrayImage,
+    progress: &Progress,
+) -> Result<GrayImage, String> {
+    progress.stage("Measuring clip margin", 0, false)?;
     let [l, t, r, b] = extent(guide)?;
     let (w, h) = (r - l + 1, b - t + 1);
     let region = image::imageops::crop_imm(guide, l, t, w, h).to_image();
@@ -788,7 +813,9 @@ pub fn inside(frame: &RgbImage, guide: &GrayImage) -> Result<GrayImage, String> 
     let mut weights = vec![1.; rows.len()];
     let mut field = [[0.; 3]; 6];
     let mut delta = Vec::new();
-    for _ in 0..4 {
+    progress.stage("Fitting clip background", 4, false)?;
+    for n in 0..4 {
+        progress.step(n)?;
         if weights.iter().filter(|&&a| a != 0.).count() < 64 {
             break;
         }
@@ -811,6 +838,7 @@ pub fn inside(frame: &RgbImage, guide: &GrayImage) -> Result<GrayImage, String> 
         }
     }
     let threshold = (quantile(delta, 0.98) + 2.).max(6.);
+    progress.stage("Separating surface", 0, false)?;
     let fg = GrayImage::from_fn(w, h, |x, y| {
         let v = lab(frame[(l + x, t + y)].0.map(f64::from));
         Luma([255
@@ -847,7 +875,9 @@ pub fn inside(frame: &RgbImage, guide: &GrayImage) -> Result<GrayImage, String> 
         .map(|i| lab(frame[(l + i % w, t + i / w)].0.map(f64::from)))
         .collect();
     let mut edge_map = GrayImage::new(w, h);
+    progress.stage("Detecting surface edges", 3, false)?;
     for ch in 0..3 {
+        progress.step(ch as u64)?;
         let channel = GrayImage::from_fn(w, h, |x, y| {
             Luma([local_lab[(y * w + x) as usize][ch] as u8])
         });
@@ -877,7 +907,9 @@ pub fn inside(frame: &RgbImage, guide: &GrayImage) -> Result<GrayImage, String> 
         }
     }
     let mut rectangles = Vec::new();
-    for points in edge_parts {
+    progress.stage("Matching surface outline", edge_parts.len() as u64, false)?;
+    for (index, points) in edge_parts.into_iter().enumerate() {
+        progress.step(index as u64)?;
         if points.len() < 8 {
             continue;
         }
@@ -972,6 +1004,17 @@ pub fn analyze(
     classic: bool,
     sensitivity: f64,
 ) -> Result<Surface, String> {
+    analyze_with(frame, mask, classic, sensitivity, &Progress::default())
+}
+
+pub(crate) fn analyze_with(
+    frame: &RgbImage,
+    mask: &GrayImage,
+    classic: bool,
+    sensitivity: f64,
+    progress: &Progress,
+) -> Result<Surface, String> {
+    progress.stage("Sampling surface", 0, false)?;
     let [left, top, right, bottom] = extent(mask)?;
     let (w, h) = (right - left + 1, bottom - top + 1);
     let crop = image::imageops::crop_imm(frame, left, top, w, h).to_image();
@@ -1042,7 +1085,10 @@ pub fn analyze(
     };
     let mut weights = base.clone();
     let mut c = None;
-    for _ in 0..if classic { 5 } else { 7 } {
+    let rounds = if classic { 5 } else { 7 };
+    progress.stage("Fitting surface", rounds, false)?;
+    for n in 0..rounds {
+        progress.step(n)?;
         if weights.iter().filter(|&&v| v > 0.02).count() < minimum {
             break;
         }
@@ -1079,20 +1125,25 @@ pub fn analyze(
     let mut ink = GrayImage::new(w, h);
     let mut fill = frame.clone();
     let mut errors = Vec::new();
-    for (x, y, _) in valid.enumerate_pixels().filter(|(_, _, p)| p[0] != 0) {
-        let q = predict(&field, row(x, y)).map(|v| v.clamp(0., 255.));
-        let v = crop[(x, y)].0.map(f64::from);
-        let d = if classic {
-            norm(v, q)
-        } else {
-            norm(lab(v), lab(q))
-        };
-        errors.push(d);
-        fill[(left + x, top + y)] = Rgb(q.map(|v| v as u8));
-        if d >= sensitivity && inside[(x, y)][0] != 0 {
-            ink[(x, y)][0] = 255;
+    progress.stage("Separating ink", u64::from(h), false)?;
+    for y in 0..h {
+        progress.step(u64::from(y))?;
+        for x in (0..w).filter(|&x| valid[(x, y)][0] != 0) {
+            let q = predict(&field, row(x, y)).map(|v| v.clamp(0., 255.));
+            let v = crop[(x, y)].0.map(f64::from);
+            let d = if classic {
+                norm(v, q)
+            } else {
+                norm(lab(v), lab(q))
+            };
+            errors.push(d);
+            fill[(left + x, top + y)] = Rgb(q.map(|v| v as u8));
+            if d >= sensitivity && inside[(x, y)][0] != 0 {
+                ink[(x, y)][0] = 255;
+            }
         }
     }
+    progress.stage("Cleaning ink", 0, false)?;
     let ink = morph(&morph(&morph(&ink, 1, true), 1, false), 1, true);
     let mut full = GrayImage::new(frame.width(), frame.height());
     for c in components(&ink).into_iter().filter(|c| c.len() >= 3) {

@@ -4,11 +4,11 @@ mod selection;
 use super::button;
 use gpui::{
     App, Application, Bounds, Context, MouseButton, Pixels, RenderImage, Window, WindowBounds,
-    WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
+    WindowOptions, canvas, div, point, prelude::*, px, relative, rgb, size,
 };
 use hephaestus_frame::number::{NumberState, number_key};
 use hephaestus_mask::{
-    Editor,
+    Editor, Progress,
     lasso::{EditMode, Lasso, LiveWire},
 };
 use image::{Frame, GrayImage, Luma, Rgba, RgbaImage};
@@ -17,6 +17,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 type ResultValue = Rc<RefCell<Result<Option<Value>, String>>>;
@@ -44,6 +45,8 @@ struct Change {
     points: Vec<[i32; 3]>,
     bounds: Option<[i32; 4]>,
     ink_edited: bool,
+    ink_sensitivity: u8,
+    classic_ink: bool,
     sensitivity: Option<u8>,
 }
 
@@ -80,6 +83,9 @@ struct View {
     mode: &'static str,
     error: Option<String>,
     outcome: ResultValue,
+    progress: Arc<Progress>,
+    working: Option<(&'static str, Instant)>,
+    job: u64,
 }
 
 fn frame_image(data: &Editor, i: usize, split: Option<f32>, patch: bool) -> Arc<RenderImage> {
@@ -91,7 +97,7 @@ fn frame_image(data: &Editor, i: usize, split: Option<f32>, patch: bool) -> Arc<
         let rgb = match split {
             Some(f) if (x as f32) < f * w as f32 => source.0,
             Some(_) if patch => {
-                if let Some(layer) = &r.rendered
+                if let Some(layer) = r.rendered.as_ref().and_then(|p| p.layer.as_ref())
                     && r.patch.is_some()
                     && x >= layer.x
                     && y >= layer.y
@@ -205,13 +211,16 @@ impl View {
     }
 
     fn snapshot(&self, sensitivity: Option<u8>) -> Change {
-        let r = &self.data.as_ref().unwrap().regions[self.active];
+        let data = self.data.as_ref().unwrap();
+        let r = &data.regions[self.active];
         Change {
             mask: r.mask.clone(),
             ink: r.ink.clone(),
             points: r.prompts.clone(),
             bounds: r.bounds,
             ink_edited: self.ink_edited[self.active],
+            ink_sensitivity: data.sensitivity,
+            classic_ink: data.profile == "autogrask-classic",
             sensitivity,
         }
     }
@@ -224,9 +233,7 @@ impl View {
             if !self.ink_edited[i] {
                 region.ink = None;
             }
-            region.repaired = None;
-            region.patch = None;
-            region.rendered = None;
+            region.invalidate_patch();
         }
     }
 
@@ -252,21 +259,31 @@ impl View {
         let (from, to) = if redo { (future, past) } else { (past, future) };
         if let Some(last) = from.pop() {
             let data = self.data.as_mut().unwrap();
+            let classic_ink = data.profile == "autogrask-classic";
+            let same_ink = last.ink_sensitivity == last.sensitivity.unwrap_or(data.sensitivity)
+                && last.classic_ink == classic_ink;
             let r = &mut data.regions[self.active];
             let active = Change {
                 mask: std::mem::replace(&mut r.mask, last.mask),
-                ink: std::mem::replace(&mut r.ink, last.ink),
+                ink: std::mem::replace(
+                    &mut r.ink,
+                    if same_ink || last.ink_edited {
+                        last.ink
+                    } else {
+                        None
+                    },
+                ),
                 points: std::mem::replace(&mut r.prompts, last.points),
                 bounds: std::mem::replace(&mut r.bounds, last.bounds),
                 ink_edited: std::mem::replace(&mut self.ink_edited[self.active], last.ink_edited),
+                ink_sensitivity: data.sensitivity,
+                classic_ink,
                 sensitivity: last
                     .sensitivity
                     .map(|old| std::mem::replace(&mut data.sensitivity, old)),
             };
             to.push(active);
-            r.repaired = None;
-            r.patch = None;
-            r.rendered = None;
+            r.invalidate_patch();
             if last.sensitivity.is_some() {
                 self.invalidate_other_regions();
             }
@@ -281,6 +298,8 @@ impl View {
         let ink = matches!(self.tool, Tool::InkAdd | Tool::InkErase);
         if ink {
             self.ink_edited[self.active] = true;
+        } else if !self.ink_edited[self.active] {
+            r.ink = None;
         }
         if ink && r.ink.is_none() {
             r.ink = Some(GrayImage::new(w, h));
@@ -331,8 +350,7 @@ impl View {
                 }
             }
         }
-        r.repaired = None;
-        r.patch = None;
+        r.invalidate_patch();
     }
 
     fn node_gesture(&mut self, cursor: gpui::Point<Pixels>, new: bool) {
@@ -390,8 +408,8 @@ impl View {
                 let r = &mut self.data.as_mut().unwrap().regions[self.active];
                 r.mask = mask;
                 r.ink = None;
-                r.repaired = None;
-                r.patch = None;
+                self.ink_edited[self.active] = false;
+                r.invalidate_patch();
                 self.refresh();
             }
             Err(e) => {
@@ -455,44 +473,93 @@ impl View {
         let mut data = self.data.take().unwrap();
         let i = self.active;
         let mode = self.mode;
+        let progress = Arc::clone(&data.progress);
+        progress.reset();
+        self.job += 1;
+        let job = self.job;
+        let label = match action {
+            "segment" => "Segment",
+            "inpaint" => "Rebuild",
+            "preview" => "Video / ASS patch",
+            "inside" => "Inside clip",
+            "whole" => "Whole clip",
+            "ink" | "threshold" => "Detect ink",
+            "find" => "Find area",
+            "grow" => "Expand",
+            "shrink" => "Shrink",
+            _ => "Apply",
+        };
+        self.working = Some((label, Instant::now()));
+        let paint = move |image: RgbaImage| {
+            progress.stage("Tracing ASS patch", u64::from(image.height()), false)?;
+            hephaestus_drawing::pixels_to_ass_with(image, 0., 0., &mut |y| {
+                progress.step(u64::from(y))
+            })
+        };
         let work = cx.background_spawn(async move {
             let result = match action {
                 "segment" => data.refine(i).map(|_| None),
                 "inpaint" => data.repair(i).map(|_| None),
-                "preview" => data
-                    .render_patch(i, |image| hephaestus_drawing::pixels_to_ass(image, 0., 0.))
-                    .map(|_| None),
+                "preview" => data.render_patch(i, paint).map(|_| None),
                 "inside" | "whole" => data.guide_mode(i, action == "inside").map(|_| None),
                 "ink" | "threshold" => data.detect_ink(i).map(|_| None),
-                "find" => hephaestus_mask::surface::global(&data.frame, 1).and_then(|out| {
+                "find" => (|| -> Result<Option<Value>, String> {
+                    data.progress.stage("Finding area", 0, false)?;
+                    let mask = hephaestus_mask::surface::global(&data.frame, 1)?
+                        .into_iter()
+                        .next()
+                        .ok_or("No area detected.")?;
+                    data.progress.check()?;
                     let r = &mut data.regions[i];
-                    r.mask = out.into_iter().next().ok_or("No area detected.")?;
-                    r.repaired = None;
+                    r.mask = mask;
                     r.ink = None;
-                    r.patch = None;
+                    r.invalidate_patch();
                     Ok(None)
-                }),
+                })(),
                 "grow" | "shrink" => {
                     let r = &mut data.regions[i];
                     r.mask = hephaestus_mask::surface::morph(&r.mask, 1, action == "grow");
                     r.ink = None;
-                    r.repaired = None;
-                    r.patch = None;
+                    r.invalidate_patch();
                     Ok(None)
                 }
-                _ => data
-                    .finish(mode, |image| {
-                        hephaestus_drawing::pixels_to_ass(image, 0., 0.)
-                    })
-                    .map(Some),
+                _ => data.finish(mode, paint).map(Some),
             };
             (data, result)
         });
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let live = view.update(cx, |v, cx| {
+                    let live = v.job == job && v.working.is_some();
+                    if live {
+                        cx.notify();
+                    }
+                    live
+                });
+                if !matches!(live, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |view, cx| {
             let (data, result) = work.await;
             let _ = view.update_in(cx, |view, w, cx| {
+                let cancelled = data.progress.cancelled();
+                let immediate = data.immediate;
                 view.data = Some(data);
+                view.working = None;
                 match result {
+                    Ok(Some(_)) | Err(_) if cancelled => {
+                        if immediate {
+                            w.remove_window();
+                        } else {
+                            view.error = Some(format!("{label} cancelled."));
+                        }
+                    }
                     Ok(Some(value)) => {
                         *view.outcome.borrow_mut() = Ok(Some(value));
                         w.remove_window();
@@ -525,6 +592,10 @@ impl View {
                         view.load_nodes();
                         view.refresh();
                     }
+                    Err(e) if immediate => {
+                        *view.outcome.borrow_mut() = Err(e);
+                        w.remove_window();
+                    }
                     Err(e) => view.error = Some(e),
                 }
                 cx.notify();
@@ -535,17 +606,26 @@ impl View {
     }
 }
 
+impl Drop for View {
+    fn drop(&mut self) {
+        self.progress.cancel();
+    }
+}
+
 impl Render for View {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| {
-                if number_key(v, e, w, cx) {
+                if v.working.is_none() && number_key(v, e, w, cx) {
                     return;
                 }
                 let k = &e.keystroke;
                 if k.key == "escape" {
-                    if v.unfinished() {
+                    if v.working.is_some() {
+                        v.progress.cancel();
+                        cx.notify();
+                    } else if v.unfinished() {
                         v.clear_lasso();
                         cx.notify();
                     } else {
@@ -608,9 +688,60 @@ impl Render for View {
             .bg(rgb(0x1c2025))
             .text_color(rgb(0xf0eee9));
         let Some(data) = self.data.as_ref() else {
-            return root
-                .child("Processing mask…")
-                .child(button("Cancel", false).on_click(|_, w, _| w.remove_window()));
+            let (stage, native, fraction, part) = self.progress.status();
+            let stage = if stage.is_empty() { "Starting" } else { stage };
+            let cancelling = self.progress.cancelled();
+            let (action, start) = self.working.expect("active mask operation");
+            let seconds = start.elapsed().as_secs();
+            let mut panel = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xl().child(format!(
+                    "{action} · {}:{:02} elapsed",
+                    seconds / 60,
+                    seconds % 60
+                )));
+            if let Some((index, count)) = part {
+                panel = panel.child(format!("Region {index} / {count}"));
+            }
+            panel = panel.child(match fraction {
+                Some(f) => format!("{stage} · {:.0}%", f * 100.),
+                None => stage.to_owned(),
+            });
+            if let Some(f) = fraction {
+                panel = panel.child(
+                    div()
+                        .w_full()
+                        .h(px(6.))
+                        .rounded_sm()
+                        .bg(rgb(0x33373e))
+                        .child(div().h_full().rounded_sm().w(relative(f)).bg(rgb(0xd08a45))),
+                );
+            }
+            if cancelling {
+                panel = panel.child(if native {
+                    "Waiting for the current library call to finish…"
+                } else {
+                    "Cancelling…"
+                });
+            }
+            return root.child(panel).child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(div().flex_1())
+                    .child(
+                        button("Close without applying", false)
+                            .on_click(|_, w, _| w.remove_window()),
+                    )
+                    .child(
+                        button("Cancel", cancelling).on_click(cx.listener(|v, _, _, cx| {
+                            v.progress.cancel();
+                            cx.notify();
+                        })),
+                    ),
+            );
         };
         let count = data.regions.len();
         let mut header = div()
@@ -701,14 +832,7 @@ impl Render for View {
     }
 }
 
-pub fn edit(mut data: Editor) -> Result<Option<Value>, String> {
-    if data.immediate {
-        return data
-            .finish("fill", |image| {
-                hephaestus_drawing::pixels_to_ass(image, 0., 0.)
-            })
-            .map(Some);
-    }
+pub fn edit(data: Editor) -> Result<Option<Value>, String> {
     let mode = if data.profile == "direct" {
         "clip"
     } else {
@@ -741,39 +865,48 @@ pub fn edit(mut data: Editor) -> Result<Option<Value>, String> {
                 .map(|_| (Vec::new(), Vec::new()))
                 .collect();
             let ink_edited = vec![false; data.regions.len()];
-            cx.new(|_| View {
-                data: Some(data),
-                active: 0,
-                tool: Tool::AddPoint,
-                last_selection: Tool::AddPoint,
-                radius: 14,
-                hardness: 100,
-                snap: false,
-                lasso: Lasso::new(EditMode::Add),
-                wire: LiveWire::default(),
-                trace: Default::default(),
-                lasso_mode: EditMode::Add,
-                edge_width: 12,
-                straight: false,
-                long_arc: false,
-                camera: selection::Camera::default(),
-                pan: None,
-                advanced: false,
-                numbers: NumberState::default(),
-                number_preview: None,
-                nodes: Vec::new(),
-                held: None,
-                start: None,
-                last: None,
-                split: 0.5,
-                image,
-                canvas_bounds: Rc::new(Cell::new(Bounds::default())),
-                history,
-                ink_edited,
-                focus,
-                mode,
-                error: None,
-                outcome: ret,
+            let progress = Arc::clone(&data.progress);
+            cx.new(|cx| {
+                if data.immediate {
+                    cx.defer_in(w, |view: &mut View, w, cx| view.process("apply", w, cx));
+                }
+                View {
+                    data: Some(data),
+                    active: 0,
+                    tool: Tool::AddPoint,
+                    last_selection: Tool::AddPoint,
+                    radius: 14,
+                    hardness: 100,
+                    snap: false,
+                    lasso: Lasso::new(EditMode::Add),
+                    wire: LiveWire::default(),
+                    trace: Default::default(),
+                    lasso_mode: EditMode::Add,
+                    edge_width: 12,
+                    straight: false,
+                    long_arc: false,
+                    camera: selection::Camera::default(),
+                    pan: None,
+                    advanced: false,
+                    numbers: NumberState::default(),
+                    number_preview: None,
+                    nodes: Vec::new(),
+                    held: None,
+                    start: None,
+                    last: None,
+                    split: 0.5,
+                    image,
+                    canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+                    history,
+                    ink_edited,
+                    focus,
+                    mode,
+                    error: None,
+                    outcome: ret,
+                    progress,
+                    working: None,
+                    job: 0,
+                }
             })
         }) {
             *outcome.borrow_mut() = Err(e.to_string());

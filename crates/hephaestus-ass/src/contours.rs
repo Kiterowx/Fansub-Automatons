@@ -1,11 +1,21 @@
 use image::GrayImage;
 
 pub fn pixel_contours(mask: &GrayImage) -> Result<Vec<Vec<[f64; 2]>>, String> {
+    pixel_contours_with(mask, || Ok(()))
+}
+
+pub fn pixel_contours_with(
+    mask: &GrayImage,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<Vec<Vec<[f64; 2]>>, String> {
     let (width, height) = mask.dimensions();
     let stride = width as usize + 1;
     let mut edges = vec![0u8; stride * (height as usize + 1)];
     let mut count = 0usize;
     for (x, y, pixel) in mask.enumerate_pixels() {
+        if x == 0 && y % 16 == 0 {
+            check()?;
+        }
         if pixel[0] == 0 {
             continue;
         }
@@ -31,6 +41,9 @@ pub fn pixel_contours(mask: &GrayImage) -> Result<Vec<Vec<[f64; 2]>>, String> {
     }
     let mut rings = Vec::new();
     for start in 0..edges.len() {
+        if start % 16384 == 0 {
+            check()?;
+        }
         while edges[start] != 0 {
             let mut at = start;
             let mut direction = edges[at].trailing_zeros() as usize;
@@ -63,8 +76,16 @@ pub fn pixel_contours(mask: &GrayImage) -> Result<Vec<Vec<[f64; 2]>>, String> {
 }
 
 pub fn simplify_path(p: &[[f64; 2]], error: f64) -> Vec<[f64; 2]> {
+    try_simplify_path(p, error, || Ok(())).unwrap_or_else(|e: std::convert::Infallible| match e {})
+}
+
+pub fn try_simplify_path<E>(
+    p: &[[f64; 2]],
+    error: f64,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<Vec<[f64; 2]>, E> {
     if p.len() < 3 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let dist = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
     let mut first = 0;
@@ -81,7 +102,7 @@ pub fn simplify_path(p: &[[f64; 2]], error: f64) -> Vec<[f64; 2]> {
             }
         }
         if far <= error * error {
-            return Vec::new();
+            return Ok(Vec::new());
         }
     }
     let rotated: Vec<_> = p
@@ -99,6 +120,7 @@ pub fn simplify_path(p: &[[f64; 2]], error: f64) -> Vec<[f64; 2]> {
     keep[middle] = true;
     let mut jobs = vec![(0, middle), (middle, p.len())];
     while let Some((a, b)) = jobs.pop() {
+        check()?;
         if b <= a + 1 {
             continue;
         }
@@ -132,7 +154,7 @@ pub fn simplify_path(p: &[[f64; 2]], error: f64) -> Vec<[f64; 2]> {
         .map(|(&p, _)| p)
         .collect();
     if path.len() < 3 {
-        return path;
+        return Ok(path);
     }
     let n = path.len();
     let mut compact = Vec::with_capacity(n);
@@ -160,5 +182,5 @@ pub fn simplify_path(p: &[[f64; 2]], error: f64) -> Vec<[f64; 2]> {
             i += 1;
         }
     }
-    compact
+    Ok(compact)
 }

@@ -20,7 +20,78 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
 };
+
+pub const CANCELLED: &str = "Cancelled.";
+
+#[derive(Default)]
+pub struct Progress {
+    cancelled: AtomicBool,
+    done: AtomicU64,
+    total: AtomicU64,
+    part: AtomicUsize,
+    parts: AtomicUsize,
+    stage: Mutex<(&'static str, bool)>,
+}
+
+impl Progress {
+    pub fn reset(&self) {
+        self.cancelled.store(false, Relaxed);
+        self.part.store(0, Relaxed);
+        self.parts.store(0, Relaxed);
+        let _ = self.stage("", 0, false);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.cancelled() {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn stage(&self, label: &'static str, total: u64, native: bool) -> Result<(), String> {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        *stage = (label, native);
+        self.done.store(0, Relaxed);
+        self.total.store(total, Relaxed);
+        self.check()
+    }
+
+    pub fn step(&self, done: u64) -> Result<(), String> {
+        self.done.store(done, Relaxed);
+        self.check()
+    }
+
+    pub fn part(&self, index: usize, count: usize) {
+        self.parts.store(count, Relaxed);
+        self.part.store(index, Relaxed);
+    }
+
+    pub fn status(&self) -> (&'static str, bool, Option<f32>, Option<(usize, usize)>) {
+        let stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        let (label, native) = *stage;
+        let total = self.total.load(Relaxed);
+        let inner = (total > 0).then(|| self.done.load(Relaxed).min(total) as f32 / total as f32);
+        let (part, parts) = (self.part.load(Relaxed), self.parts.load(Relaxed));
+        if parts == 0 {
+            return (label, native, inner, None);
+        }
+        (label, native, inner, Some(((part + 1).min(parts), parts)))
+    }
+}
 
 pub(crate) fn coord(pos: u32, out: u32, input: u32) -> (usize, usize, f32) {
     let x = (((pos as f64 + 0.5) * input as f64 / out as f64) - 0.5)
@@ -80,6 +151,13 @@ pub(crate) fn resize(image: &RgbImage, w: u32, h: u32) -> RgbImage {
     })
 }
 
+const TRANSFER_LIMIT: usize = 7_900_000;
+
+pub struct PatchPreview {
+    pub layer: Option<hephaestus_ass::Overlay>,
+    lines: Option<Vec<String>>,
+    bytes: usize,
+}
 
 pub struct Region {
     pub order: usize,
@@ -89,10 +167,18 @@ pub struct Region {
     pub bounds: Option<[i32; 4]>,
     pub repaired: Option<RgbImage>,
     pub patch: Option<RgbaImage>,
-    pub rendered: Option<hephaestus_ass::Overlay>,
+    pub rendered: Option<PatchPreview>,
     pub ink: Option<GrayImage>,
     engine: &'static str,
     bands: Vec<[u8; 3]>,
+}
+
+impl Region {
+    pub fn invalidate_patch(&mut self) {
+        self.repaired = None;
+        self.patch = None;
+        self.rendered = None;
+    }
 }
 
 pub struct Editor {
@@ -104,123 +190,147 @@ pub struct Editor {
     pub sensitivity: u8,
     pub simplify: f64,
     pub contour_error: f64,
+    pub progress: Arc<Progress>,
 }
 
 impl Editor {
     pub fn refine(&mut self, i: usize) -> Result<(), String> {
-        let region = &mut self.regions[i];
-        region.mask = self.models.segment(
+        let p = &self.progress;
+        let region = &self.regions[i];
+        if !region.prompts.is_empty() || region.bounds.is_some() {
+            p.stage("Loading segmentation model", 0, true)?;
+            self.models.check(true)?;
+        }
+        p.stage("Segmenting", 0, true)?;
+        let mut mask = self.models.segment(
             &self.frame,
             &region.prompts,
             region.bounds,
             region.guide.as_ref(),
         )?;
+        p.check()?;
         if let Some(g) = &region.guide {
-            for (p, &v) in region.mask.iter_mut().zip(g.iter()) {
+            for (p, &v) in mask.iter_mut().zip(g.iter()) {
                 if v == 0 {
                     *p = 0;
                 }
             }
         }
-        region.repaired = None;
+        let region = &mut self.regions[i];
+        region.mask = mask;
         region.ink = None;
-        region.patch = None;
+        region.invalidate_patch();
         Ok(())
     }
 
     pub fn repair(&mut self, i: usize) -> Result<(), String> {
-        let r = &mut self.regions[i];
-        if r.repaired.is_none() {
-            r.rendered = None;
-            r.bands.clear();
-            if r.mask.iter().all(|&v| v == 0) {
-                return Err("Select an area to inpaint.".into());
-            }
-            if self.profile == "direct" {
-                let repaired = restore(&mut self.models, &self.frame, &r.mask)?;
-                r.patch = Some(palette::patch(&repaired, &r.mask));
-                r.repaired = Some(repaired);
-                r.engine = "LaMa";
-            } else {
-                let fit = surface::analyze(
-                    &self.frame,
-                    &r.mask,
-                    self.profile == "autogrask-classic",
-                    f64::from(self.sensitivity),
-                )?;
-                if self.profile == "autogrask"
-                    || self.profile == "autogrask-classic"
-                    || (self.profile == "auto" && fit.texture <= 14.)
-                {
-                    r.engine = if self.profile == "autogrask-classic" {
-                        "autogrask-classic"
-                    } else {
-                        "autogrask"
-                    };
-                    let (image, bands) = surface::gradient(&fit, &r.mask);
-                    r.bands = bands;
-                    r.patch = Some(image);
-                    r.ink.get_or_insert(fit.ink);
-                    r.repaired = Some(fit.fill);
-                } else {
-                    let ink = r.ink.get_or_insert(fit.ink);
-                    let (w, h) = ink.dimensions();
-                    let inpaint = GrayImage::from_fn(w, h, |x, y| {
-                        let present = r.mask[(x, y)][0] != 0
-                            && (-2i32..=2).any(|dy| {
-                                let k = if dy.abs() == 2 { 0 } else { 2 };
-                                (-k..=k).any(|dx| {
-                                    let (i, j) =
-                                        (x as i64 + i64::from(dx), y as i64 + i64::from(dy));
-                                    i >= 0
-                                        && j >= 0
-                                        && i < i64::from(w)
-                                        && j < i64::from(h)
-                                        && ink[(i as u32, j as u32)][0] != 0
-                                })
-                            });
-                        image::Luma([255 * u8::from(present)])
-                    });
-                    let (repaired, engine) = match restore(&mut self.models, &self.frame, &inpaint)
-                    {
-                        Ok(image) => (image, "LaMa"),
-                        Err(_) => (telea::restore(&self.frame, &inpaint)?, "Telea"),
-                    };
-                    r.patch = Some(profile_patch(&repaired, &r.mask));
-                    r.repaired = Some(repaired);
-                    r.engine = engine;
-                }
-            }
+        if self.regions[i].repaired.is_some() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    pub fn detect_ink(&mut self, i: usize) -> Result<(), String> {
-        let r = &mut self.regions[i];
-        r.ink = Some(
-            surface::analyze(
+        let p = &self.progress;
+        let r = &self.regions[i];
+        if r.mask.iter().all(|&v| v == 0) {
+            return Err("Select an area to inpaint.".into());
+        }
+        let (repaired, patch, ink, bands, engine) = if self.profile == "direct" {
+            let repaired = inpaint::restore_with(&mut self.models, &self.frame, &r.mask, p)?;
+            p.stage("Grouping patch colors", 0, false)?;
+            let patch = palette::patch(&repaired, &r.mask);
+            (repaired, patch, None, Vec::new(), "LaMa")
+        } else {
+            let fit = surface::analyze_with(
                 &self.frame,
                 &r.mask,
                 self.profile == "autogrask-classic",
                 f64::from(self.sensitivity),
-            )?
-            .ink,
-        );
-        r.repaired = None;
-        r.patch = None;
+                p,
+            )?;
+            if self.profile == "autogrask"
+                || self.profile == "autogrask-classic"
+                || (self.profile == "auto" && fit.texture <= 14.)
+            {
+                let engine = if self.profile == "autogrask-classic" {
+                    "autogrask-classic"
+                } else {
+                    "autogrask"
+                };
+                p.stage("Building gradient bands", 0, false)?;
+                let (image, bands) = surface::gradient(&fit, &r.mask);
+                let fresh = r.ink.is_none().then_some(fit.ink);
+                (fit.fill, image, fresh, bands, engine)
+            } else {
+                let fresh = r.ink.is_none().then_some(fit.ink);
+                let ink = fresh.as_ref().or(r.ink.as_ref()).unwrap();
+                let (w, h) = ink.dimensions();
+                let inpaint = GrayImage::from_fn(w, h, |x, y| {
+                    let present = r.mask[(x, y)][0] != 0
+                        && (-2i32..=2).any(|dy| {
+                            let k = if dy.abs() == 2 { 0 } else { 2 };
+                            (-k..=k).any(|dx| {
+                                let (i, j) = (x as i64 + i64::from(dx), y as i64 + i64::from(dy));
+                                i >= 0
+                                    && j >= 0
+                                    && i < i64::from(w)
+                                    && j < i64::from(h)
+                                    && ink[(i as u32, j as u32)][0] != 0
+                            })
+                        });
+                    image::Luma([255 * u8::from(present)])
+                });
+                let (repaired, engine) =
+                    match inpaint::restore_with(&mut self.models, &self.frame, &inpaint, p) {
+                        Ok(image) => (image, "LaMa"),
+                        Err(e) if p.cancelled() => return Err(e),
+                        Err(_) => (telea::restore_with(&self.frame, &inpaint, p)?, "Telea"),
+                    };
+                p.stage("Grouping patch colors", 0, false)?;
+                let patch = profile_patch(&repaired, &r.mask);
+                (repaired, patch, fresh, Vec::new(), engine)
+            }
+        };
+        p.check()?;
+        let r = &mut self.regions[i];
+        r.rendered = None;
+        r.bands = bands;
+        r.patch = Some(patch);
+        if ink.is_some() {
+            r.ink = ink;
+        }
+        r.repaired = Some(repaired);
+        r.engine = engine;
+        Ok(())
+    }
+
+    pub fn detect_ink(&mut self, i: usize) -> Result<(), String> {
+        let ink = surface::analyze_with(
+            &self.frame,
+            &self.regions[i].mask,
+            self.profile == "autogrask-classic",
+            f64::from(self.sensitivity),
+            &self.progress,
+        )?
+        .ink;
+        self.progress.check()?;
+        let r = &mut self.regions[i];
+        r.ink = Some(ink);
+        r.invalidate_patch();
         Ok(())
     }
     pub fn guide_mode(&mut self, i: usize, inside: bool) -> Result<(), String> {
-        let r = &mut self.regions[i];
-        let g = r.guide.as_ref().ok_or("This region has no ASS guide.")?;
-        r.mask = if inside {
-            surface::inside(&self.frame, g)?
+        let g = self.regions[i]
+            .guide
+            .as_ref()
+            .ok_or("This region has no ASS guide.")?;
+        let mask = if inside {
+            surface::inside_with(&self.frame, g, &self.progress)?
         } else {
             g.clone()
         };
+        self.progress.check()?;
+        let r = &mut self.regions[i];
+        r.mask = mask;
         r.ink = None;
-        r.repaired = None;
-        r.patch = None;
+        r.invalidate_patch();
         Ok(())
     }
 
@@ -234,7 +344,7 @@ impl Editor {
         if self.profile == "direct" {
             paint(image.clone())
         } else {
-            surface::patch_lines(image, self.simplify, &self.regions[i].bands)
+            surface::patch_lines_with(image, self.simplify, &self.regions[i].bands, &self.progress)
         }
     }
 
@@ -245,8 +355,26 @@ impl Editor {
     ) -> Result<(), String> {
         let lines = self.lines(i, paint)?;
         let (w, h) = self.frame.dimensions();
-        let ass = hephaestus_ass::drawing_script(w, h, lines);
-        self.regions[i].rendered = hephaestus_ass::Renderer::installed(w, h)?.render(&ass, 0)?;
+        self.progress
+            .stage("Rendering preview with libass", 0, true)?;
+        let ass = hephaestus_ass::drawing_script(w, h, &lines);
+        let rendered = hephaestus_ass::Renderer::installed(w, h)?.render(&ass, 0)?;
+        self.progress.check()?;
+        let used: usize = self
+            .regions
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != i)
+            .filter_map(|(_, region)| region.rendered.as_ref().map(|preview| preview.bytes))
+            .sum();
+        let bytes = lines.iter().map(String::capacity).sum::<usize>()
+            + lines.capacity() * size_of::<String>();
+        let fits = used + bytes <= TRANSFER_LIMIT;
+        self.regions[i].rendered = Some(PatchPreview {
+            layer: rendered,
+            lines: fits.then_some(lines),
+            bytes: if fits { bytes } else { 0 },
+        });
         Ok(())
     }
 
@@ -255,22 +383,40 @@ impl Editor {
         mode: &str,
         paint: impl Fn(RgbaImage) -> Result<Vec<String>, String>,
     ) -> Result<Value, String> {
+        let progress = Arc::clone(&self.progress);
+        let count = self.regions.len();
         let mut groups = Vec::new();
-        for i in 0..self.regions.len() {
-            let tolerance = if mode == "fill" { 0. } else { self.contour_error };
+        for i in 0..count {
+            progress.part(i, count);
+            progress.stage("Tracing outline", 0, false)?;
+            let tolerance = if mode == "fill" {
+                0.
+            } else {
+                self.contour_error
+            };
             let path = contour_with_error(&self.regions[i].mask, tolerance)
                 .map_err(|e| format!("Region {}: {e}", self.regions[i].order))?;
             let mut group = json!({"order":self.regions[i].order,"path":path});
             if mode == "fill" {
-                group["lines"] = json!(self.lines(i, &paint)?);
+                group["lines"] = match self.regions[i]
+                    .rendered
+                    .as_ref()
+                    .and_then(|p| p.lines.as_ref())
+                {
+                    Some(lines) => json!(lines),
+                    None => json!(self.lines(i, &paint)?),
+                };
                 group["stats"] = json!({"engine":self.regions[i].engine});
             }
             groups.push(group);
         }
+        progress.part(count, count);
+        progress.stage("Packing output", 0, false)?;
         let reply = json!({"version":1,"status":"ok","output_mode":mode,"regions":groups});
-        if reply.to_string().len() > 7_900_000 {
+        if reply.to_string().len() > TRANSFER_LIMIT {
             return Err("The combined mask output exceeds the ASS transfer limit.".into());
         }
+        progress.check()?;
         Ok(reply)
     }
 }
@@ -373,6 +519,7 @@ fn compose(
         sensitivity: 18,
         simplify: 0.8,
         contour_error: 0.,
+        progress: Arc::default(),
     };
     if request.inside {
         for i in 0..editor.regions.len() {

@@ -15,10 +15,17 @@ fn image(mut img: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
 
+fn preview_size(w: u32, h: u32) -> (u32, u32) {
+    let factor = (512.0 / f64::from(w)).min(350.0 / f64::from(h)).min(1.0);
+    (
+        (f64::from(w) * factor).round().max(1.) as u32,
+        (f64::from(h) * factor).round().max(1.) as u32,
+    )
+}
+
 pub(super) fn original(source: &Source) -> Arc<RenderImage> {
-    let mut view = image::DynamicImage::ImageRgba8(source.image.clone())
-        .thumbnail(512, 350)
-        .into_rgba8();
+    let (w, h) = preview_size(source.image.width(), source.image.height());
+    let mut view = image::imageops::thumbnail(&source.image, w, h);
     for p in view.pixels_mut() {
         let alpha = u32::from(p[3]);
         for c in &mut p.0[..3] {
@@ -34,11 +41,7 @@ pub(super) fn rendered(
     result: &ResultLines,
 ) -> Result<Arc<RenderImage>, String> {
     let (w, h) = (result.width, result.height);
-    let factor = (512.0 / f64::from(w)).min(350.0 / f64::from(h)).min(1.0);
-    let (pw, ph) = (
-        (f64::from(w) * factor).round().max(1.) as u32,
-        (f64::from(h) * factor).round().max(1.) as u32,
-    );
+    let (pw, ph) = preview_size(w, h);
     let (x, y) = request.position();
     let [dx, dy] = result.offset;
     let position = format!(r"\pos({},{})", x + f64::from(dx), y + f64::from(dy));

@@ -110,13 +110,12 @@ pub fn valid_region(quad: Quad, [w, h]: [u32; 2]) -> bool {
             .all(|&[x, y]| x >= 0. && x < w as f64 && y >= 0. && y < h as f64)
 }
 
-fn contains(quad: Quad, at: Point) -> bool {
+pub(super) fn contains(quad: Quad, at: Point) -> bool {
     let side = |i: usize| {
         let (a, b) = (quad[i], quad[(i + 1) % 4]);
         (b[0] - a[0]) * (at[1] - a[1]) - (b[1] - a[1]) * (at[0] - a[0])
     };
-    let first = side(0);
-    (1..4).all(|i| side(i) * first >= 0.)
+    (0..4).all(|i| side(i) >= 0.) || (0..4).all(|i| side(i) <= 0.)
 }
 
 pub fn features(

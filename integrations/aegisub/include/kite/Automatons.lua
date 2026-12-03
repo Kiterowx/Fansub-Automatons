@@ -1,5 +1,5 @@
 local DependencyControl = require("l0.DependencyControl")
-local depctrl = DependencyControl({name="kite.Automatons", moduleName="kite.Automatons", version="1.4.5",
+local depctrl = DependencyControl({name="kite.Automatons", moduleName="kite.Automatons", version="1.5.0",
     author="Kiterow", description="Fansub Automatons runtime and Hephaestus services",
     feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json",
     {{"kite.PyBridge",version="2.0.3",feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"}, {"l0.dkjson",version="0.7.0",feed="https://raw.githubusercontent.com/TypesettingTools/DependencyControl/publish/DependencyControl.json"}}})
@@ -789,6 +789,29 @@ end
 
 function M.installModels()
     return M.install("automask")
+end
+
+function M.supportsVocalProfiles()
+    local _, state = installation(M.config().home)
+    return state and type(state.vocal_profiles) == "table" or false
+end
+
+function M.installVocalProfile(profile)
+    local names = {fast="MDX-Net", quality="BS-RoFormer"}
+    local name = assert(names[profile], "Unknown vocal profile.")
+    local home = M.config().home
+    local root, state = installation(home)
+    local binary = binaryAt(root)
+    assert(binary and state, "Timing is not installed.")
+    local button = aegisub.dialog.display({{class="label", label="Download " .. name .. " and its required runtime?"}},
+        {"Install", "Cancel"}, {cancel="Cancel"})
+    if button ~= "Install" then return false end
+    aegisub.progress.task("Installing " .. name)
+    local ok, detail, code = Bridge.runProcess({executable=binary, args={"install", "--progress-window", "--home", home,
+        "--aegisub", Bridge.decodedPath("?user"), "--modules", "timing", "--vocals", profile,
+        "--host", state.managed_host and "managed" or "existing", "--device", "installed"}})
+    if not ok and code ~= 130 then M.notice(detail) end
+    return ok
 end
 
 do

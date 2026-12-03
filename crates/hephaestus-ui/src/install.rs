@@ -1,8 +1,11 @@
 use gpui::{
     App, Application, Bounds, Context, PathPromptOptions, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, rgb, size,
+    prelude::*, px, relative, rgb, size,
 };
-use std::{cell::RefCell, collections::BTreeSet, ffi::OsString, path::PathBuf, rc::Rc};
+use std::{
+    cell::RefCell, collections::BTreeSet, ffi::OsString, path::PathBuf, rc::Rc, sync::Arc,
+    time::Duration,
+};
 
 const MODULES: [(&str, &str); 7] = [
     ("drawing", "Drawing"),
@@ -14,12 +17,18 @@ const MODULES: [(&str, &str); 7] = [
     ("muxing", "Muxing"),
 ];
 
+type WindowResult = Rc<RefCell<Result<(), String>>>;
+
+#[derive(Default)]
 struct Installer {
     home: PathBuf,
     profile: PathBuf,
     host: &'static str,
     modules: BTreeSet<String>,
     installed: BTreeSet<String>,
+    vocals: BTreeSet<String>,
+    installed_vocals: BTreeSet<String>,
+    progress: Arc<hephaestus_package::InstallProgress>,
     missing_host: bool,
     estimate: String,
     revision: u64,
@@ -31,27 +40,34 @@ struct Installer {
 impl Installer {
     fn load_modules(&mut self) {
         self.installed = hephaestus_package::installed_modules(&self.home);
-        self.modules = if self.installed.is_empty() {
-            MODULES.iter().map(|&(id, _)| id.to_owned()).collect()
-        } else {
-            self.installed.clone()
-        };
+        self.installed_vocals = hephaestus_package::installed_vocal_profiles(&self.home);
+        self.vocals.extend(self.installed_vocals.iter().cloned());
+        self.modules.extend(self.installed.iter().cloned());
     }
 
     fn estimate(&mut self, cx: &mut Context<Self>) {
         self.revision += 1;
         let revision = self.revision;
-        let (home, profile, modules, host) = (
+        let (home, profile, mut modules, host) = (
             self.home.clone(),
             self.profile.clone(),
             self.modules.clone(),
             self.host,
         );
-        self.estimate = "Calculating download size…".into();
+        let all = modules.is_empty();
+        let vocals = if all {
+            modules.extend(MODULES.iter().map(|&(id, _)| id.to_owned()));
+            hephaestus_package::VOCAL_PROFILES.map(str::to_owned).into()
+        } else if modules.contains("timing") {
+            self.vocals.clone()
+        } else {
+            BTreeSet::new()
+        };
+        self.estimate = "Calculating space…".into();
         let calculation = cx.background_executor().spawn(async move {
             let missing_host = hephaestus_package::host::missing_existing(host, &profile);
             (
-                hephaestus_package::download_size(&home, &profile, &modules, host),
+                hephaestus_package::install_size(&home, &profile, &modules, &vocals, host),
                 missing_host,
             )
         });
@@ -61,11 +77,14 @@ impl Installer {
                 if view.revision == revision {
                     view.missing_host = missing_host;
                     view.estimate = match result {
-                        Ok(0) => "Download size: 0 MB".into(),
-                        Ok(bytes) => {
-                            format!("Estimated download: {:.1} MB", bytes as f64 / 1_000_000.)
-                        }
-                        Err(error) => format!("Download size unavailable: {error}"),
+                        Ok(size) => format!(
+                            "{}: {:.1} MB   ·   Space needed: {:.1} MB   ·   Available: {:.1} MB",
+                            if all { "Full download" } else { "Download" },
+                            size.download as f64 / 1e6,
+                            size.required as f64 / 1e6,
+                            size.available as f64 / 1e6
+                        ),
+                        Err(error) => format!("Space estimate unavailable: {error}"),
                     };
                     cx.notify();
                 }
@@ -104,6 +123,8 @@ impl Installer {
                                 view.home = path;
                             }
                             if view.home != previous_home {
+                                view.modules.clear();
+                                view.vocals.clear();
                                 view.load_modules();
                             }
                             view.estimate(cx);
@@ -120,9 +141,15 @@ impl Installer {
     }
 
     fn start(&mut self, all: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         if all {
+            self.vocals
+                .extend(hephaestus_package::VOCAL_PROFILES.map(str::to_owned));
             self.modules
                 .extend(MODULES.iter().map(|&(id, _)| id.to_owned()));
+            self.estimate(cx);
         }
         let modules = self.modules.iter().cloned().collect::<Vec<_>>().join(",");
         let args = vec![
@@ -134,21 +161,68 @@ impl Installer {
             self.host.into(),
             "--modules".into(),
             modules.into(),
+            "--vocals".into(),
+            if self.modules.contains("timing") && !self.vocals.is_empty() {
+                self.vocals
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+                    .into()
+            } else {
+                "none".into()
+            },
         ];
+        self.install(args, None, cx);
+    }
+
+    fn install(
+        &mut self,
+        args: Vec<OsString>,
+        completion: Option<WindowResult>,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         self.status = "Verifying and installing selected resources…".into();
+        self.progress = Arc::default();
+        let progress = self.progress.clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                if !matches!(
+                    view.update(cx, |v, cx| {
+                        if v.busy {
+                            cx.notify();
+                        }
+                        v.busy
+                    }),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+        })
+        .detach();
         let installation = cx
             .background_executor()
-            .spawn(async move { hephaestus_package::run(&args) });
+            .spawn(async move { hephaestus_package::run_with_progress(&args, &progress) });
         cx.spawn(async move |view, cx| {
             let result = installation.await;
             let _ = view.update(cx, |view, cx| {
+                view.busy = false;
+                if let Some(completion) = completion {
+                    *completion.borrow_mut() = result;
+                    cx.quit();
+                    return;
+                }
                 view.completed = result.is_ok();
                 view.status = result
                     .err()
                     .unwrap_or_else(|| "Installation complete.".into());
-                view.busy = false;
                 if !view.completed {
+                    view.load_modules();
                     view.estimate(cx);
                 }
                 cx.notify();
@@ -189,6 +263,35 @@ impl Render for Installer {
             .bg(rgb(0x1c2025))
             .text_color(rgb(0xf0eee9))
             .child(super::heading("Install"));
+        if self.busy {
+            let (stage, fraction) = self.progress.snapshot();
+            return view
+                .child(if stage.is_empty() {
+                    self.status.clone()
+                } else {
+                    stage
+                })
+                .when_some(fraction, |d, f| {
+                    d.child(
+                        div()
+                            .h(px(5.))
+                            .w_full()
+                            .bg(rgb(0x404449))
+                            .child(div().h_full().w(relative(f)).bg(rgb(0xd08a45))),
+                    )
+                })
+                .child(div().flex_1())
+                .when(self.progress.can_cancel(), |d| {
+                    d.child(
+                        super::button("Cancel installation", false).on_click(cx.listener(
+                            |v, _, _, cx| {
+                                v.progress.cancel();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                });
+        }
         for (profile, label, button, path) in [
             (
                 false,
@@ -263,12 +366,37 @@ impl Render for Installer {
                     }),
             );
         }
+        let timing = self.modules.contains("timing");
+        let full = self.modules.len() == MODULES.len()
+            && self.vocals.len() == hephaestus_package::VOCAL_PROFILES.len();
+        let mut profiles = div()
+            .flex()
+            .gap_2()
+            .items_center()
+            .child("Vocal separation");
+        for (profile, label) in [("fast", "Fast"), ("quality", "Quality")] {
+            let installed = self.installed_vocals.contains(profile);
+            profiles = profiles.child(
+                super::button(label, self.vocals.contains(profile))
+                    .when(installed, |b| b.cursor_default().opacity(0.65))
+                    .when(!installed && !self.busy && !self.completed, |b| {
+                        b.on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.vocals.remove(profile) {
+                                v.vocals.insert(profile.into());
+                            }
+                            v.estimate(cx);
+                            cx.notify();
+                        }))
+                    }),
+            );
+        }
         view.child(if self.installed.is_empty() {
             "Tools"
         } else {
             "Tools · Installed tools stay selected"
         })
         .child(tools)
+        .when(timing, |d| d.child(profiles))
         .when(!self.completed, |d| d.child(self.estimate.clone()))
         .child(self.status.clone())
         .child(div().flex_1())
@@ -299,13 +427,17 @@ impl Render for Installer {
                     |d| {
                         d.child(
                             super::button(
-                                if self.modules.len() == MODULES.len() {
-                                    if self.installed.len() == MODULES.len() {
+                                if full {
+                                    if self.installed.len() == MODULES.len()
+                                        && self.installed_vocals.len() == 2
+                                    {
                                         "Update all"
                                     } else {
                                         "Install all"
                                     }
-                                } else if self.modules == self.installed {
+                                } else if self.modules == self.installed
+                                    && self.vocals == self.installed_vocals
+                                {
                                     "Update installed"
                                 } else {
                                     "Install selected"
@@ -316,21 +448,28 @@ impl Render for Installer {
                         )
                     },
                 )
-                .when(
-                    !self.busy && !self.completed && self.modules.len() < MODULES.len(),
-                    |d| {
-                        d.child(
-                            super::button("Install all", self.modules.is_empty())
-                                .on_click(cx.listener(|v, _, _, cx| v.start(true, cx))),
-                        )
-                    },
-                ),
+                .when(!self.busy && !self.completed && !full, |d| {
+                    d.child(
+                        super::button("Install all", self.modules.is_empty())
+                            .on_click(cx.listener(|v, _, _, cx| v.start(true, cx))),
+                    )
+                }),
         )
     }
 }
 
-pub fn open(home: PathBuf, profile: PathBuf) -> Result<(), String> {
-    let result = Rc::new(RefCell::new(Ok(())));
+pub enum InstallWindow {
+    Setup { home: PathBuf, profile: PathBuf },
+    Progress(Vec<OsString>),
+}
+
+pub fn open(mode: InstallWindow) -> Result<(), String> {
+    let setup = matches!(&mode, InstallWindow::Setup { .. });
+    let result = Rc::new(RefCell::new(if setup {
+        Ok(())
+    } else {
+        Err("Installation cancelled.".into())
+    }));
     let copy = result.clone();
     Application::new()
         .with_assets(super::Artwork)
@@ -344,35 +483,45 @@ pub fn open(home: PathBuf, profile: PathBuf) -> Result<(), String> {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(660.), px(566.)),
+                    if setup {
+                        size(px(700.), px(630.))
+                    } else {
+                        size(px(520.), px(220.))
+                    },
                     cx,
                 ))),
                 ..Default::default()
             };
+            let completion = copy.clone();
             if let Err(error) = cx.open_window(options, move |w, cx| {
                 w.set_window_title("Hephaestus · Install");
                 let installer = cx.new(|cx| {
                     let mut installer = Installer {
-                        home,
-                        profile,
                         host: "auto",
-                        modules: BTreeSet::new(),
-                        installed: BTreeSet::new(),
-                        missing_host: false,
-                        estimate: String::new(),
-                        revision: 0,
-                        status: String::new(),
-                        busy: false,
-                        completed: false,
+                        ..Default::default()
                     };
-                    installer.load_modules();
-                    installer.estimate(cx);
+                    match mode {
+                        InstallWindow::Setup { home, profile } => {
+                            installer.home = home;
+                            installer.profile = profile;
+                            installer.load_modules();
+                            installer.estimate(cx);
+                        }
+                        InstallWindow::Progress(args) => {
+                            installer.install(args, Some(completion), cx)
+                        }
+                    }
                     installer
                 });
                 let weak = installer.downgrade();
                 w.on_window_should_close(cx, move |_, cx| {
-                    weak.upgrade()
-                        .is_none_or(|installer| !installer.read(cx).busy)
+                    weak.upgrade().is_none_or(|installer| {
+                        let view = installer.read(cx);
+                        if view.busy {
+                            view.progress.cancel();
+                        }
+                        !view.busy
+                    })
                 });
                 installer
             }) {

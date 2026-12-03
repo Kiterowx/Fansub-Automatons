@@ -1,12 +1,13 @@
 #[cfg(feature = "contours")]
 pub mod contours;
 mod path;
-pub fn drawing_script(w: u32, h: u32, lines: impl IntoIterator<Item = String>) -> String {
+pub fn drawing_script(w: u32, h: u32, lines: impl IntoIterator<Item = impl AsRef<str>>) -> String {
     use std::fmt::Write;
     let mut ass = format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\nScaledBorderAndShadow: yes\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: D,Arial,20,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
     for line in lines {
+        let line = line.as_ref();
         writeln!(
             &mut ass,
             "Dialogue: 0,0:00:00.00,0:00:01.00,D,,0,0,0,,{line}"

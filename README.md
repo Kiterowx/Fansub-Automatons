@@ -17,16 +17,16 @@ Hephaestus Fansubber adds seven tools for typesetting, timing and muxing to Aegi
 ## Install
 
 1. On Windows 10 or 11 x64, download `hephaestus.exe` from the [Windows release](https://github.com/Kiterowx/Fansub-Automatons/releases/latest) and close Aegisub.
-2. Run the installer and choose **Install all**, or select individual tools. The installer shows the estimated download size. It downloads the selected components into the installation folder.
+2. Run the installer and choose **Install all**, or select individual tools. For Timing, select **Fast** or **Quality** to include vocal separation. **Install all** includes both profiles.
 3. Choose **Open Aegisub**. The tools appear under **Automation → Hephaestus Fansubber → Automata**.
 
-With all seven tools and Aegisub selected, a new CPU installation downloads about 1.37 GB and uses about 2.20 GB on NTFS. A new CUDA installation downloads about 5.68 GB and requires at least 6.49 GB of free space on NTFS. The installer reuses cached components.
+The installer shows the estimated download, the space needed to install the selected components and the free space on the destination drive.
 
 The installer uses the copies of `curl.exe` and `tar.exe` supplied with Windows. Automatic detection uses a compatible 64-bit Aegisub build with LuaJIT and video frame access. For a portable Aegisub, choose its profile folder and use the existing copy. If the bundled editor reports a startup error in a deeply nested folder, choose a shorter installation path.
 
 The default installation folder is `%LOCALAPPDATA%\Kiterow\Hephaestus`. The installer places the macro in `automation/autoload` and its Lua modules in `automation/include` under the selected Aegisub profile. The macro reads the installation location from `config/kite.Automatons.json`, launches the active executable and exchanges requests over a local Windows named pipe. Editors that need Aegisub video frames use shared memory.
 
-To update, run the new executable, select the same Aegisub profile and installation folder, and choose **Update installed**. If all seven tools are installed, the button reads **Update all**. The installer checks files by content and downloads missing or changed components. If a download stops, run the same executable again.
+To update, run the new executable, select the same Aegisub profile and installation folder, and choose **Update installed**. With all tools and both vocal profiles installed, choose **Update all**. The installer checks files by content and downloads missing or changed components. To resume a cancelled or interrupted download, run the same executable again and select the same installation folder. If the server does not accept a partial download, the installer restarts that file.
 
 Shortcuts and favorites stay in your Aegisub profile. If a shortcut points to a renamed command, reassign it in Aegisub's hotkey settings.
 
@@ -38,7 +38,7 @@ This PowerShell command installs Drawing on its own.
 .\hephaestus.exe install --modules drawing 2>&1 | Out-Host
 ```
 
-Use `--home` to choose the installation folder and `--aegisub` to specify a portable Aegisub profile.
+Use `install --modules timing` for speech detection, waveforms and keyframes. Add `--vocals fast`, `--vocals quality` or `--vocals fast,quality` to install vocal separation. Use `--home` to choose the installation folder and `--aegisub` to specify a portable Aegisub profile.
 
 ## Use
 

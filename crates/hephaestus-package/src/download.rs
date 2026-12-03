@@ -1,10 +1,12 @@
-use crate::{Asset, Result, copy_limited, load_object, release_id, verify};
+use crate::{
+    Asset, InstallProgress, Manifest, Result, copy_limited, load_object, release_id, verify_with,
+};
 use flate2::read::DeflateDecoder;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::{self, BufReader, Read},
-    os::windows::process::CommandExt,
+    fs::{self, File},
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -32,7 +34,166 @@ pub fn valid_url(url: &str) -> bool {
         .is_some_and(|(port, path)| port.parse::<u16>().is_ok() && !path.is_empty())
 }
 
-fn fetch(url: &str, receive: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result<()> {
+pub(super) struct Partials {
+    dir: PathBuf,
+    stamp: String,
+}
+
+impl Partials {
+    pub fn new(cache: &Path, key: &str, stamp: &str) -> Self {
+        Self {
+            dir: cache.join(format!(".downloads-{key}")),
+            stamp: stamp.into(),
+        }
+    }
+
+    fn file(&self, url: &str, digest: &str) -> PathBuf {
+        let mut hash = blake3::Hasher::new();
+        hash.update(url.as_bytes())
+            .update(&[0])
+            .update(digest.as_bytes());
+        self.dir.join(format!("{}.part", hash.finalize().to_hex()))
+    }
+
+    fn available(&self, url: &str, digest: &str, size: u64) -> u64 {
+        self.file(url, digest)
+            .symlink_metadata()
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= size)
+            .map_or(0, |m| m.len())
+    }
+
+    pub fn prepare(
+        &self,
+        manifest: &Manifest,
+        selected: &[&Asset],
+        missing: &BTreeSet<String>,
+    ) -> Result<()> {
+        let mut keep = BTreeSet::new();
+        for a in selected.iter().filter(|a| missing.contains(&a.hash)) {
+            if let Some(group) = &a.pack {
+                keep.insert(self.file(&manifest.packs[group], &self.stamp));
+            } else if let Some(url) = &a.url {
+                keep.insert(self.file(url, &a.hash));
+            }
+        }
+        if keep.is_empty() && !self.dir.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.dir)?;
+        if !crate::legacy_assets::ordinary(self.dir.parent().unwrap(), &self.dir)? {
+            return Err("Invalid partial download directory.".into());
+        }
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let owned = path.extension().is_some_and(|s| s == "part")
+                && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
+                    s.len() == 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                });
+            if owned && !keep.contains(&path) && path.symlink_metadata()?.is_file() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(&self) {
+        let _ = fs::remove_dir(&self.dir);
+    }
+}
+
+pub(super) fn costs(
+    manifest: &Manifest,
+    selected: &[&Asset],
+    missing: &BTreeSet<String>,
+    partials: &Partials,
+) -> (u64, u64, u64) {
+    let groups: BTreeSet<_> = selected
+        .iter()
+        .filter(|a| missing.contains(&a.hash))
+        .filter_map(|a| a.pack.as_ref())
+        .collect();
+    let mut sizes = BTreeMap::new();
+    for a in &manifest.files {
+        if let Some(group) = &a.pack
+            && groups.contains(group)
+        {
+            let (size, assets) = sizes.entry(group).or_insert_with(|| (0u64, Vec::new()));
+            *size += a.packed;
+            if missing.contains(&a.hash) {
+                assets.push(&a.hash);
+            }
+        }
+    }
+    let mut left = missing.clone();
+    let (mut transfer, mut scratch, mut saved) = (0, 0, 0);
+    for (group, (size, assets)) in sizes {
+        let mut needed = false;
+        for hash in assets {
+            needed |= left.remove(hash);
+        }
+        if !needed {
+            continue;
+        }
+        let remaining = size - partials.available(&manifest.packs[group], &partials.stamp, size);
+        transfer += remaining;
+        scratch = scratch.max(remaining);
+    }
+    for a in selected {
+        if let Some(url) = &a.url
+            && left.remove(&a.hash)
+        {
+            let size = if a.member.is_some() {
+                a.archive_size
+            } else {
+                a.size
+            };
+            let available = partials.available(url, &a.hash, size);
+            transfer += size - available;
+            if a.member.is_some() {
+                scratch = scratch.max(size - available);
+            } else {
+                saved += available;
+            }
+        }
+    }
+    (transfer, scratch, saved)
+}
+
+fn fetch(
+    url: &str,
+    label: &str,
+    name: PathBuf,
+    work: &Path,
+    size: u64,
+    progress: &InstallProgress,
+) -> Result<(PathBuf, File)> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, GetFileInformationByHandle,
+    };
+    let mut part = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&name)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(part.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if info.nNumberOfLinks != 1
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !part.metadata()?.is_file()
+    {
+        return Err("Invalid partial download file.".into());
+    }
+    if part.metadata()?.len() > size {
+        part.set_len(0)?;
+    }
     let mut path = [0u16; 32768];
     let n = unsafe {
         windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
@@ -44,10 +205,20 @@ fn fetch(url: &str, receive: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result
         return Err("Windows system directory is unavailable.".into());
     }
     let curl = PathBuf::from(String::from_utf16(&path[..n])?).join("curl.exe");
-    let mut child = Command::new(curl)
-        .creation_flags(0x08000000)
-        .args([
-            "--disable",
+    loop {
+        progress.check()?;
+        let start = part.seek(SeekFrom::End(0))?;
+        if start == size {
+            part.rewind()?;
+            return Ok((name, part));
+        }
+        let headers = NamedTempFile::new_in(work)?;
+        let mut command = Command::new(&curl);
+        command
+            .arg("--disable")
+            .arg("--dump-header")
+            .arg(headers.path());
+        command.creation_flags(0x08000000).args([
             "--globoff",
             "--fail",
             "--silent",
@@ -67,39 +238,96 @@ fn fetch(url: &str, receive: impl FnOnce(&mut dyn Read) -> Result<()>) -> Result
             "1",
             "--speed-time",
             "90",
-            "--",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let mut body = BufReader::with_capacity(
-        128 * 1024,
-        child.stdout.take().ok_or("Missing download stream.")?,
-    );
-    let result = receive(&mut body).and_then(|()| {
-        if body.read(&mut [0u8; 1])? != 0 {
-            return Err("Unexpected data after the release resource.".into());
+            "--max-filesize",
+            &size.to_string(),
+        ]);
+        if start != 0 {
+            command.args(["--continue-at", &start.to_string()]);
         }
-        Ok(())
-    });
-    drop(body);
-    let interrupted = result.is_err() && child.try_wait()?.is_none();
-    if interrupted {
-        let _ = child.kill();
+        let mut child = command
+            .args(["--", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(part.try_clone()?))
+            .spawn()?;
+        let status = loop {
+            if let Err(error) = progress.check() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+            let received = part.metadata()?.len();
+            if received > size {
+                let _ = child.kill();
+                let _ = child.wait();
+                part.set_len(0)?;
+                return Err("Download exceeds its declared size.".into());
+            }
+            progress.report(
+                format!(
+                    "Downloading {label} · {:.1} / {:.1} MB",
+                    received as f64 / 1e6,
+                    size as f64 / 1e6
+                ),
+                received,
+                size,
+            );
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let mut response = Vec::new();
+        File::open(headers.path())?
+            .take(256 * 1024)
+            .read_to_end(&mut response)?;
+        let response = String::from_utf8_lossy(&response);
+        let head = response
+            .rsplit("\r\n\r\n")
+            .find(|head| head.starts_with("HTTP/"))
+            .unwrap_or("");
+        let http = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("");
+        let range = head.lines().find_map(|line| {
+            let (field, value) = line.split_once(':')?;
+            field
+                .eq_ignore_ascii_case("content-range")
+                .then(|| value.trim())
+        });
+        let expected = format!("bytes {start}-{}/{}", size - 1, size);
+        if start != 0
+            && (status.code() == Some(33)
+                || matches!(http, "200" | "416")
+                || http == "206" && range != Some(expected.as_str()))
+        {
+            part.set_len(0)?;
+            continue;
+        }
+        if !status.success() {
+            return Err(format!("Download failed ({status}).").into());
+        }
+        if http != "200" && !(http == "206" && range == Some(expected.as_str())) {
+            part.set_len(0)?;
+            return Err("Unexpected HTTP response for release download.".into());
+        }
+        if part.metadata()?.len() != size {
+            return Err("Incomplete release download.".into());
+        }
     }
-    let status = child.wait()?;
-    if !interrupted && !status.success() {
-        return Err(format!("Download failed ({status}).").into());
-    }
-    result?;
-    Ok(())
 }
 
-fn save(cache: &Path, work: &Path, a: &Asset, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+fn save(
+    cache: &Path,
+    work: &Path,
+    a: &Asset,
+    progress: &InstallProgress,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let mut temp = NamedTempFile::new_in(work)?;
     write(temp.as_file_mut())?;
-    if !verify(temp.path(), a)? {
+    if !verify_with(temp.path(), a, progress)? {
         return Err(format!("Checksum mismatch: {}", a.path).into());
     }
     temp.as_file().sync_all()?;
@@ -171,24 +399,32 @@ impl Existing {
         paths
     }
 
-    pub fn restore(&self, cache: &Path, work: &Path, a: &Asset) -> Result<bool> {
-        if verify(&cache.join(&a.hash), a)? {
+    pub fn restore(
+        &self,
+        cache: &Path,
+        work: &Path,
+        a: &Asset,
+        progress: &InstallProgress,
+    ) -> Result<bool> {
+        if verify_with(&cache.join(&a.hash), a, progress)? {
             return Ok(true);
         }
         for p in self.candidates(a) {
-            if verify(&p, a)? {
+            if verify_with(&p, a, progress)? {
                 if a.path.starts_with("providers/separator/models/")
                     && crate::legacy_assets::ordinary(&self.home, &p)?
                     && std::fs::hard_link(&p, cache.join(&a.hash)).is_ok()
                 {
                     let linked = cache.join(&a.hash);
-                    if verify(&linked, a)? {
+                    if verify_with(&linked, a, progress)? {
                         return Ok(true);
                     }
                     std::fs::remove_file(linked)?;
                     continue;
                 }
-                save(cache, work, a, |f| copy_limited(File::open(&p)?, f, a.size))?;
+                save(cache, work, a, progress, |f| {
+                    copy_limited(progress.reader(File::open(&p)?), f, a.size)
+                })?;
                 return Ok(true);
             }
         }
@@ -203,6 +439,8 @@ pub(super) fn receive(
     missing: &mut BTreeSet<String>,
     cache: &Path,
     work: &Path,
+    progress: &InstallProgress,
+    partials: &Partials,
 ) -> Result<()> {
     let groups: BTreeSet<_> = selected
         .iter()
@@ -217,46 +455,110 @@ pub(super) fn receive(
         if !entries.iter().any(|a| missing.contains(&a.hash)) {
             continue;
         }
-        fetch(&packs[group], |stream| {
-            for a in &entries {
-                let mut segment = (&mut *stream).take(a.packed);
+        let total = entries.iter().map(|a| a.packed).sum();
+        let (path, file) = fetch(
+            &packs[group],
+            group,
+            partials.file(&packs[group], &partials.stamp),
+            work,
+            total,
+            progress,
+        )?;
+        let mut stream = BufReader::with_capacity(128 * 1024, file);
+        let result = (|| -> Result<()> {
+            for (index, a) in entries.iter().enumerate() {
+                progress.check()?;
+                if index % 16 == 0 {
+                    progress.report(
+                        format!("Unpacking {group}"),
+                        index as u64,
+                        entries.len() as u64,
+                    );
+                }
                 if missing.contains(&a.hash) {
-                    save(cache, work, a, |file| {
-                        copy_limited(DeflateDecoder::new(&mut segment), file, a.size)
+                    stream.seek(SeekFrom::Start(a.offset))?;
+                    save(cache, work, a, progress, |file| {
+                        copy_limited(
+                            progress.reader(DeflateDecoder::new(stream.by_ref().take(a.packed))),
+                            file,
+                            a.size,
+                        )
                     })?;
                     missing.remove(&a.hash);
                 }
-                io::copy(&mut segment, &mut io::sink())?;
-                if segment.limit() != 0 {
-                    return Err("Incomplete release archive.".into());
-                }
             }
             Ok(())
-        })
-        .map_err(|e| format!("Could not install {group}: {e}"))?;
+        })();
+        drop(stream);
+        progress.check()?;
+        if result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<io::Error>())
+            .is_none_or(|err| {
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                )
+            })
+        {
+            fs::remove_file(path)?;
+        }
+        result.map_err(|e| format!("Could not install {group}: {e}"))?;
     }
     for a in selected {
         if let Some(url) = &a.url
             && missing.contains(&a.hash)
         {
-            save(cache, work, a, |file| {
-                fetch(url, |stream| {
-                    if let Some(member) = &a.member {
-                        crate::member::extract(
-                            stream,
-                            file,
-                            work,
-                            member,
-                            a.archive_size,
-                            &a.archive_sha256,
-                            a.size,
-                        )
-                    } else {
-                        copy_limited(stream, file, a.size)
-                    }
-                })
-            })
-            .map_err(|e| format!("Could not install {}: {e}", a.path))?;
+            let size = if a.member.is_some() {
+                a.archive_size
+            } else {
+                a.size
+            };
+            let label = a.path.rsplit('/').next().unwrap_or(&a.path);
+            let (path, mut part) = fetch(
+                url,
+                label,
+                partials.file(url, &a.hash),
+                work,
+                size,
+                progress,
+            )?;
+            progress.report(format!("Verifying {label}"), 0, 0);
+            if let Some(member) = &a.member {
+                let result = save(cache, work, a, progress, |file| {
+                    crate::member::extract(
+                        &mut part,
+                        file,
+                        &path,
+                        member,
+                        a.archive_size,
+                        &a.archive_sha256,
+                        a.size,
+                    )
+                });
+                drop(part);
+                if result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<io::Error>())
+                    .is_none()
+                {
+                    fs::remove_file(path)?;
+                }
+                result?;
+            } else {
+                let digest = blake3::Hasher::new()
+                    .update_reader(progress.reader(&mut part))?
+                    .finalize();
+                part.sync_all()?;
+                drop(part);
+                if digest.to_hex().as_str() != a.hash {
+                    fs::remove_file(path)?;
+                    return Err(format!("Checksum mismatch: {}", a.path).into());
+                }
+                fs::rename(path, cache.join(&a.hash))?;
+            }
             missing.remove(&a.hash);
         }
     }

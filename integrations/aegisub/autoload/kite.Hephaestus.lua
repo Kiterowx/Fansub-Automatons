@@ -4,7 +4,7 @@ package.preload["Yutils"] = function() return require("tstools.Yutils") end
 script_name = "Hephaestus Fansubber"
 script_description = "Drawing, Mask, Motion, Warp, Timing, Blur and Muxing for Aegisub."
 script_author = "Kiterow"
-script_version = "1.4.5"
+script_version = "1.5.0"
 script_namespace = "kite.Hephaestus"
 
 local DependencyControl = require("l0.DependencyControl")
@@ -15,7 +15,7 @@ local dependencies = DependencyControl({
         {"ZF.main", version="2.3.0", feed="https://raw.githubusercontent.com/TypesettingTools/zeref-Aegisub-Scripts/main/DependencyControl.json"},
         {"aka.command", version="1.0.2", feed="https://raw.githubusercontent.com/Akatmks/Akatsumekusa-Aegisub-Scripts/master/DependencyControl.json"},
         {"kite.AssContext", version="2.0.1", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
-        {"kite.Automatons", version="1.4.5", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
+        {"kite.Automatons", version="1.5.0", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.Core", version="2.0.3", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.MotionEngine", version="3.9.2", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
         {"kite.PyBridge", version="2.0.4", feed="https://raw.githubusercontent.com/Kiterowx/Kite-Aegisub-Scripts/main/DependencyControl.json"},
@@ -27,6 +27,11 @@ local dependencies = DependencyControl({
 dependencies:requireModules()
 
 local Automatons = require("kite.Automatons")
+local lineProgress = require("kite.Core").LineOps.progress
+
+local function reportRows(label, done, total)
+    lineProgress(("%s (%d/%d)"):format(label, done, total), total > 0 and 100 * done / total or 100)
+end
 
 local function registerAutoBlur()
     local script_name = "Auto Blur"
@@ -496,6 +501,9 @@ local function registerAutoMotion()
             local a, b = aegisub.ms_from_frame(frame), aegisub.ms_from_frame(frame + 1)
             Check(a and b and b > a, "The video frame times are invalid.")
             centers[#centers + 1] = (a + b) / 2
+            if #centers % 128 == 0 or #centers == window.frame_count then
+                reportRows("Reading frame times", #centers, window.frame_count)
+            end
         end
         local fps = window.frame_count * 1000 / (aegisub.ms_from_frame(window.end_frame) - aegisub.ms_from_frame(window.start_frame))
         return {version=1, video=video, start_frame=window.start_frame,
@@ -511,6 +519,7 @@ local function registerAutoMotion()
         request.stability, request.planar = saved.stability, saved.planar
         aegisub.progress.title("Motion")
         aegisub.progress.task("Adjust the corners in the preview and review the track.")
+        aegisub.progress.set(0)
         local range
         if not request.decode_video then range = {first=request.start_frame, last=request.start_frame + #request.centers_ms} end
         local response = Automatons.nativeCall(native, {"motion"}, request, range) or {status="cancelled"}
@@ -869,15 +878,23 @@ local function registerAutoMask()
           if not (type(group.lines) == "table" and #group.lines > 0) then
             return nil, "Region " .. tostring(item.order) .. " produced no drawings."
           end
+          local count = 0
           for key in pairs(group.lines) do
+            if count % 128 == 0 then LineOps.checkCancelled() end
+            count = count + 1
             if not (type(key) == "number" and key == math.floor(key) and key >= 1 and key <= #group.lines) then
               return nil, "Region " .. tostring(item.order) .. " contains a sparse drawing list."
             end
           end
+          local label = ("Checking patch lines for region %d/%d"):format(item.order, #items)
+          reportRows(label, 0, #group.lines)
           for line_number = 1, #group.lines do
             local text = group.lines[line_number]
             if not (validDrawingLine(text)) then
               return nil, "Region " .. tostring(item.order) .. " contains an invalid drawing at line " .. tostring(line_number) .. "."
+            end
+            if line_number % 128 == 0 or line_number == #group.lines then
+              reportRows(label, line_number, #group.lines)
             end
           end
         else
@@ -906,6 +923,7 @@ local function registerAutoMask()
         local group = groups[item.order]
         local startIndex = item.index + delta
         for offset = 0, #group.lines - 1 do
+          if offset % 128 == 0 then LineOps.checkCancelled() end
           selection[#selection + 1] = startIndex + offset
         end
         delta = delta + #group.lines - 1
@@ -915,16 +933,23 @@ local function registerAutoMask()
     local applyFill
     applyFill = function(subs, items, groups)
       local selection = replacementSelection(items, groups)
+      local done = 0
+      reportRows("Applying ASS patch", done, #selection)
       for position = #items, 1, -1 do
-        LineOps.progress("Applying fill vectors", (#items - position + 1) / math.max(#items, 1) * 100)
         local item = items[position]
         local group = groups[item.order]
         subs.delete(item.index)
-        for lineIndex = #group.lines, 1, -1 do
-          local line = copyLine(item.line)
-          line.text = group.lines[lineIndex]
-          line.comment = false
-          subs.insert(item.index, line)
+        for first = 1, #group.lines, 128 do
+          local batch = {}
+          for lineIndex = first, math.min(first + 127, #group.lines) do
+            local line = copyLine(item.line)
+            line.text = group.lines[lineIndex]
+            line.comment = false
+            batch[#batch + 1] = line
+          end
+          subs.insert(item.index + first - 1, unpack(batch))
+          done = done + #batch
+          reportRows("Applying ASS patch", done, #selection)
         end
       end
       return selection
@@ -1678,8 +1703,16 @@ local function createAudio()
         end
         if mode == "all" or mode == "isolate" then
             request.device, request.separator, request.model_dir = cfg.device, cfg.separator, cfg.separator_models
+            if manager.supportsVocalProfiles() then request.allow_profile_install = true end
         end
         local reply=manager.nativeCall(binary, {"timing"}, request)
+        if reply and reply.install_vocal_profile then
+            if not manager.installVocalProfile(reply.install_vocal_profile) then return selection end
+            binary = assert(manager.nativeBinary("chrono_audio"), "Timing is not installed.")
+            local resume = reply.resume
+            resume.ffmpeg, resume.scxvid = manager.tool("ffmpeg"), manager.tool("scxvid")
+            reply = manager.nativeCall(binary, {"timing"}, resume)
+        end
         if reply then ui.message("Timing outputs:\n" .. table.concat(reply.outputs,"\n")) end
         return selection
     end
@@ -2917,7 +2950,7 @@ end
 
     local function applyAutoTimingItems(subs, items)
         local flagged = {}
-        for _, it in ipairs(items) do
+        for i, it in ipairs(items) do
             if it.spoken then
                 local line = it.line
                 if it.use and it.s and it.e then
@@ -2936,6 +2969,7 @@ end
                 line.effect = eff
                 subs[it.idx] = line
             end
+            if i % 128 == 0 or i == #items then reportRows("Applying timing changes", i, #items) end
         end
         return flagged
     end
@@ -2945,7 +2979,7 @@ end
         if #items == 0 then return nil, "no_lines" end
 
         local stats = { matched = 0, spoken = 0, used = 0 }
-        progress("Detecting voice...", 5)
+        reportRows("Checking voice activity", 0, #items)
         for k, it in ipairs(items) do
             if it.spoken then
                 stats.spoken = stats.spoken + 1
@@ -2970,12 +3004,12 @@ end
                 end
                 if it.use then stats.used = stats.used + 1 end
             end
-            progress(nil, 5 + math.floor(45 * k / #items))
+            if it.spoken or k % 128 == 0 or k == #items then reportRows("Checking voice activity", k, #items) end
         end
 
         if mode ~= 2 and stats.matched == 0 then return nil, "no_voice" end
 
-        progress("Planning timing...", 55)
+        progress("Planning timing...", 0)
         if mode == 1 then
             local prev
             for _, it in ipairs(items) do
@@ -2992,7 +3026,7 @@ end
         end
         addCpsFlags(items, cfg)
 
-        progress("Applying...", 85)
+        reportRows("Applying timing changes", 0, #items)
         local ordinals = dialogueOrdinals(subs)
         local flagged
         if Kite.LineOps and Kite.LineOps.transaction then
@@ -3726,10 +3760,12 @@ end
         end
         if #changes>0 then
             ops.transaction(subs,"Timing",function()
-                for _,change in ipairs(changes) do
+                reportRows("Applying timing changes", 0, #changes)
+                for i,change in ipairs(changes) do
                     local line=subs[change.index]
                     line.start_time, line.end_time=change.start,change.finish
                     subs[change.index]=line
+                    if i % 128 == 0 or i == #changes then reportRows("Applying timing changes", i, #changes) end
                 end
             end)
         end
@@ -3758,7 +3794,9 @@ local function registerAutoMuxing()
     local function snapshot(subs, path)
         local info, styles, events = {"[Script Info]"}, {"[V4+ Styles]", styleFormat}, {"[Events]", eventFormat}
         local credit, language = "", ""
-        for i = 1, #subs do
+        local total = #subs
+        reportRows("Reading subtitle rows for muxing", 0, total)
+        for i = 1, total do
             local line = subs[i]
             if line.class == "info" then
                 info[#info+1] = line.raw
@@ -3770,6 +3808,7 @@ local function registerAutoMuxing()
             elseif line.class == "dialogue" then
                 events[#events+1] = line.raw
             end
+            if i % 128 == 0 or i == total then reportRows("Reading subtitle rows for muxing", i, total) end
         end
         local data = table.concat(info, "\n") .. "\n\n" .. table.concat(styles, "\n") .. "\n\n" .. table.concat(events, "\n") .. "\n"
         assert(Bridge.writeFile(path, data))
@@ -3896,6 +3935,7 @@ local function registerAutoMuxing()
             req.script_name = aegisub.file_name and aegisub.file_name() or ""
             aegisub.progress.title("Auto Muxing")
             aegisub.progress.task("Reading video and audio tracks…")
+            aegisub.progress.set(0)
             local found, detail = Automatons.muxCall(engine, "inspect", req)
             if not found then error(detail, 0) end
             if not options(req, found) then return end
@@ -3932,7 +3972,10 @@ local function registerAutoMuxing()
         end)
         Bridge.cleanup(paths)
         if not ok then UI.message(result)
-        elseif result then UI.message(result.path) end
+        elseif result then
+            local warning = result.warning and result.warning ~= "" and ("\n\n" .. result.warning) or ""
+            UI.message(result.path .. warning)
+        end
         return selection
     end
 

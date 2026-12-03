@@ -155,6 +155,13 @@ fn media_command(name: &str) -> Command {
 }
 
 fn execute(command: &mut Command) -> Result<Vec<u8>, String> {
+    execute_with_warnings(command, None)
+}
+
+fn execute_with_warnings(
+    command: &mut Command,
+    warning: Option<&mut String>,
+) -> Result<Vec<u8>, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -204,11 +211,21 @@ fn execute(command: &mut Command) -> Result<Vec<u8>, String> {
             .map_err(|_| "Cannot read process errors")?
             .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!(
-                "{name} ({status}): {}{}",
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            ));
+            let details = [String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)];
+            let message = details.iter().map(|s| s.trim())
+                .filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+            match (status.code(), warning) {
+                (Some(1), Some(report)) if details[0].lines().any(|line| line.starts_with("Multiplexing took ")) => {
+                    *report = message.lines()
+                        .filter_map(|line| line.strip_prefix("#GUI#warning "))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if report.is_empty() {
+                        return Err(format!("{name} ({status}): {message}"));
+                    }
+                }
+                _ => return Err(format!("{name} ({status}): {message}")),
+            }
         }
         Ok(stdout)
     })
@@ -328,7 +345,11 @@ fn package(spec: &Path, output: &Path) -> Result<(), String> {
     let payload = fs::read_to_string(&spec).map_err(|e| e.to_string())?;
     let req: Request =
         serde_json::from_str(payload.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-    package_request(req, base, output, None)
+    let warning = package_request(req, base, output, None)?;
+    if !warning.is_empty() {
+        eprintln!("{warning}");
+    }
+    Ok(())
 }
 
 fn package_request(
@@ -336,7 +357,7 @@ fn package_request(
     base: &Path,
     output: &Path,
     snapshot_source: Option<(&Path, &Path)>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     if output.exists() {
         return Err(format!("Output already exists: {}", output.display()));
     }
@@ -542,7 +563,13 @@ fn package_request(
         serde_json::to_vec(&arguments).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    execute(media_command("mkvmerge").arg(format!("@{}", options.display())))?;
+    let mut warning = String::new();
+    execute_with_warnings(
+        media_command("mkvmerge")
+            .args(["--ui-language", "en", "--gui-mode"])
+            .arg(format!("@{}", options.display())),
+        Some(&mut warning),
+    )?;
     let info = identify(&pending)?;
     if chapter_only.is_some() && !has_chapters(&info) {
         return Err("The selected source has no chapters".into());
@@ -582,7 +609,7 @@ fn package_request(
     pending
         .persist_noclobber(output)
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(warning)
 }
 
 pub fn versions() -> Result<String, String> {

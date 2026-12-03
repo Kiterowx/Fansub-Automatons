@@ -241,11 +241,15 @@ impl Archive {
 }
 
 fn verify(file: &Path, asset: &Asset) -> Result<bool> {
+    verify_with(file, asset, &InstallProgress::default())
+}
+
+fn verify_with(file: &Path, asset: &Asset, progress: &InstallProgress) -> Result<bool> {
     if !file.is_file() || file.metadata()?.len() != asset.size {
         return Ok(false);
     }
     Ok(blake3::Hasher::new()
-        .update_reader(File::open(file)?)?
+        .update_reader(progress.reader(File::open(file)?))?
         .finalize()
         .to_hex()
         .as_str()
@@ -259,19 +263,26 @@ fn copy_limited(mut input: impl Read, target: &mut File, limit: u64) -> Result<(
     Ok(())
 }
 
-fn unpack(source: &mut File, data: u64, asset: &Asset, cache: &Path, work: &Path) -> Result<PathBuf> {
+fn unpack(
+    source: &mut File,
+    data: u64,
+    asset: &Asset,
+    cache: &Path,
+    work: &Path,
+    progress: &InstallProgress,
+) -> Result<PathBuf> {
     let cached = cache.join(&asset.hash);
-    if verify(&cached, asset)? {
+    if verify_with(&cached, asset, progress)? {
         return Ok(cached);
     }
     let mut file = NamedTempFile::new_in(work)?;
     source.seek(SeekFrom::Start(data + asset.offset))?;
     copy_limited(
-        DeflateDecoder::new(source.take(asset.packed)),
+        progress.reader(DeflateDecoder::new(source.take(asset.packed))),
         file.as_file_mut(),
         asset.size,
     )?;
-    if !verify(file.path(), asset)? {
+    if !verify_with(file.path(), asset, progress)? {
         return Err(format!("BLAKE3 mismatch: {}", asset.path).into());
     }
     file.as_file().sync_all()?;
@@ -431,8 +442,58 @@ fn cuda_available() -> bool {
     }
 }
 
+pub const VOCAL_PROFILES: [&str; 2] = ["fast", "quality"];
+
+fn vocal_profiles(state: &serde_json::Value, modules: &BTreeSet<String>) -> BTreeSet<String> {
+    if let Some(profiles) = state["vocal_profiles"].as_array() {
+        profiles
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| VOCAL_PROFILES.contains(s))
+            .map(str::to_owned)
+            .collect()
+    } else if modules.contains("timing") {
+        VOCAL_PROFILES.map(str::to_owned).into()
+    } else {
+        BTreeSet::new()
+    }
+}
+
+pub fn installed_vocal_profiles(home: &Path) -> BTreeSet<String> {
+    let state = load_object(&home.join("native.json")).unwrap_or_default();
+    vocal_profiles(&state, &installed_modules(home))
+}
+
+fn with_vocals(modules: &BTreeSet<String>, profiles: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut selection = modules.clone();
+    selection.extend(profiles.iter().map(|profile| format!("+vocals-{profile}")));
+    selection
+}
+
+fn recorded_selection(state: &serde_json::Value, modules: &BTreeSet<String>) -> BTreeSet<String> {
+    if state["vocal_profiles"].is_array() {
+        with_vocals(modules, &vocal_profiles(state, modules))
+    } else {
+        modules.clone()
+    }
+}
+
 fn included(a: &Asset, selected: &BTreeSet<String>, host: bool, gpu: bool) -> bool {
-    (host || !a.path.starts_with("aegisub/"))
+    let voice = if a.path.starts_with("providers/separator/models/fast/") {
+        selected.contains("+vocals-fast")
+    } else if a.path.starts_with("providers/separator/models/quality/") {
+        selected.contains("+vocals-quality")
+    } else if a.path.starts_with("providers/separator/")
+        || a.pack
+            .as_deref()
+            .is_some_and(|p| p.starts_with("speech-runtime"))
+    {
+        selected.contains("+vocals-fast") || selected.contains("+vocals-quality")
+    } else {
+        true
+    };
+    voice
+        && (host || !a.path.starts_with("aegisub/"))
         && (gpu
             || !(a.path.starts_with("providers/cuda/")
                 || a.path.starts_with("providers/separator/accelerator/")
@@ -442,56 +503,92 @@ fn included(a: &Asset, selected: &BTreeSet<String>, host: bool, gpu: bool) -> bo
         && (a.modules.is_empty() || a.modules.iter().any(|m| selected.contains(m)))
 }
 
-pub fn download_size(
+pub struct InstallSize {
+    pub download: u64,
+    pub required: u64,
+    pub available: u64,
+}
+
+pub fn install_size(
     home: &Path,
     profile: &Path,
     modules: &BTreeSet<String>,
+    vocals: &BTreeSet<String>,
     host_mode: &str,
-) -> Result<u64> {
-    let ar = Archive::open(&std::env::current_exe()?)?;
+) -> Result<InstallSize> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_HARD_LINKS;
+    let exe = std::env::current_exe()?;
+    let ar = Archive::open(&exe)?;
     let managed = host::resolve(host_mode, profile, home)?;
     let gpu = cuda_available();
     let state = load_object(&home.join("native.json"))?;
-    let mut selected = modules.clone();
-    selected.extend(legacy::installed_modules(home));
+    let mut selected = with_vocals(modules, vocals);
+    selected.extend(installed_modules(home));
     let existing = download::Existing::new(home, profile, &state);
     let cache = home.join("resources");
-    let mut groups = BTreeSet::new();
-    let mut raw = BTreeSet::new();
-    let mut total = 0;
-    for a in ar
+    let folder = home
+        .ancestors()
+        .find(|p| p.is_dir())
+        .ok_or("Installation drive is unavailable.")?;
+    let wide: Vec<_> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0; 32768];
+    let mut flags = 0;
+    let links = unsafe {
+        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) != 0
+            && GetVolumeInformationW(
+                volume.as_ptr(),
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+                &mut flags,
+                null_mut(),
+                0,
+            ) != 0
+            && flags & FILE_SUPPORTS_HARD_LINKS != 0
+    };
+    let mut missing = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut costs = Vec::new();
+    let files: Vec<_> = ar
         .manifest
         .files
         .iter()
         .filter(|a| included(a, &selected, managed, gpu))
-    {
-        let matches_size = |path: &Path| path.metadata().is_ok_and(|s| s.is_file() && s.len() == a.size);
-        if matches_size(&cache.join(&a.hash)) {
-            continue;
+        .collect();
+    for a in &files {
+        let matches = |p: &Path| p.metadata().is_ok_and(|s| s.is_file() && s.len() == a.size);
+        let known = !seen.insert(&a.hash) || matches(&cache.join(&a.hash));
+        if !known && !existing.candidates(a).iter().any(|p| matches(p)) {
+            missing.insert(a.hash.clone());
         }
-        if (a.path.starts_with("models/") || a.path.starts_with("providers/separator/models/") || a.path.starts_with("providers/cuda/"))
-            && existing.candidates(a).iter().any(|path| matches_size(path))
-        {
-            continue;
-        }
-        if let Some(p) = &a.pack {
-            groups.insert(p);
-        }
-        if a.url.is_some() && raw.insert(&a.hash) {
-            total += if a.member.is_some() {
-                a.archive_size
-            } else {
-                a.size
-            };
-        }
+        costs.push((a.size, known));
     }
-    Ok(total
-        + ar.manifest
-            .files
-            .iter()
-            .filter(|a| a.pack.as_ref().is_some_and(|p| groups.contains(p)))
-            .map(|a| a.packed)
-            .sum::<u64>())
+    let cached = cache.is_dir() && {
+        let hash = blake3::Hasher::new()
+            .update_reader(File::open(&exe)?)?
+            .finalize();
+        cache.join(format!("{}.exe", hash.to_hex())).is_file()
+    };
+    let required = required_bytes(exe.metadata()?.len(), cached, links, costs.into_iter())?;
+    let mut lock_key = [0u8; 16];
+    let previous_key = File::open(home.join("native.lock"))
+        .and_then(|mut f| f.read_exact(&mut lock_key))
+        .is_ok();
+    let key = if previous_key {
+        hex::encode(lock_key)
+    } else {
+        String::new()
+    };
+    let partials = download::Partials::new(&cache, &key, &ar.stamp);
+    let (download, scratch, saved) = download::costs(&ar.manifest, &files, &missing, &partials);
+    Ok(InstallSize {
+        download,
+        required: required.saturating_sub(saved) + scratch,
+        available: free_space(folder)?,
+    })
 }
 
 fn previous_scripts(home: &Path, state: &serde_json::Value) -> Option<BTreeMap<String, String>> {
@@ -501,7 +598,7 @@ fn previous_scripts(home: &Path, state: &serde_json::Value) -> Option<BTreeMap<S
     if state["selection"].as_str()?
         != variant_id(
             &archive.stamp,
-            &modules,
+            &recorded_selection(state, &modules),
             state["managed_host"].as_bool().unwrap_or(false),
             state["cuda"].as_bool().unwrap_or(false),
         )
@@ -654,7 +751,12 @@ fn deploy(
     }
     discard_journal(home)
 }
-fn complete(path: &Path, stamp: &str, files: &[&Asset]) -> Result<bool> {
+fn complete(
+    path: &Path,
+    stamp: &str,
+    files: &[&Asset],
+    progress: &InstallProgress,
+) -> Result<bool> {
     match Archive::open(&path.join("bin/hephaestus.exe")) {
         Ok(archive) if archive.stamp == stamp => {}
         Err(error) if error.downcast_ref::<io::Error>().is_some_and(|err| {
@@ -662,8 +764,16 @@ fn complete(path: &Path, stamp: &str, files: &[&Asset]) -> Result<bool> {
         }) => return Err(error),
         _ => return Ok(false),
     }
-    for asset in files {
-        if !verify(&path.join(&asset.path), asset)? {
+    for (index, asset) in files.iter().enumerate() {
+        progress.check()?;
+        if index % 16 == 0 {
+            progress.report(
+                "Checking installed files".into(),
+                index as u64,
+                files.len() as u64,
+            );
+        }
+        if !verify_with(&path.join(&asset.path), asset, progress)? {
             return Ok(false);
         }
     }
@@ -776,18 +886,20 @@ fn work_key(lock: &mut File) -> Result<String> {
     Ok(hex::encode(key))
 }
 
-fn install(args: &[OsString]) -> Result<()> {
-    const USAGE: &str = "hephaestus install [--home DIRECTORY] [--aegisub DIRECTORY] [--modules all|drawing,warp,...] [--host auto|existing|managed] [--device auto|cpu|cuda]";
+fn install(args: &[OsString], progress: &InstallProgress) -> Result<()> {
+    const USAGE: &str = "hephaestus install [--progress-window] [--home DIRECTORY] [--aegisub DIRECTORY] [--modules all|drawing,warp,...] [--vocals none|fast|quality|fast,quality] [--host auto|existing|managed] [--device auto|cpu|cuda|installed]";
     if matches!(args,[a] if a=="--help" || a=="-h") {
         println!("{USAGE}");
         return Ok(());
     }
     let (mut home, mut profile, mut modules) = (None, None, None);
+    let mut vocals = None;
     let (mut host_mode, mut device) = ("auto", "auto");
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let val = it.next().ok_or(USAGE)?;
         match flag.to_str() {
+            Some("--vocals") if vocals.is_none() => vocals = Some(val.to_str().ok_or(USAGE)?),
             Some("--host") => host_mode = val.to_str().ok_or(USAGE)?,
             Some("--device") => device = val.to_str().ok_or(USAGE)?,
             Some("--home") if home.is_none() => home = Some(PathBuf::from(val)),
@@ -833,7 +945,20 @@ fn install(args: &[OsString]) -> Result<()> {
             .cloned()
             .unwrap_or_else(|| serde_json::json!([])),
     )?;
+    let mut profiles = installed_vocal_profiles(&home);
     let modules = modules.as_deref().unwrap_or("all");
+    match (vocals, modules) {
+        (None, "all") => profiles.extend(VOCAL_PROFILES.map(str::to_owned)),
+        (None | Some("none"), _) => {}
+        (Some(value), _) => {
+            for profile in value.split(',') {
+                if !VOCAL_PROFILES.contains(&profile) {
+                    return Err(USAGE.into());
+                }
+                profiles.insert(profile.into());
+            }
+        }
+    }
     if modules == "all" {
         selected.extend(MODULES.map(String::from));
     } else {
@@ -842,23 +967,30 @@ fn install(args: &[OsString]) -> Result<()> {
     if let Some(previous) = &previous {
         previous.modules(&mut selected);
     }
+    if !profiles.is_empty() && !selected.contains("timing") {
+        return Err("Vocal separation requires the Timing tool.".into());
+    }
     if selected.is_empty() || selected.iter().any(|s| !MODULES.contains(&s.as_str())) {
         return Err(USAGE.into());
     }
     let managed = host::resolve(host_mode, &profile, &home)?;
     let gpu = match device {
         "cpu" => false,
+        "installed" => old["cuda"]
+            .as_bool()
+            .ok_or("No installed compute device was found.")?,
         "auto" => cuda_available(),
         "cuda" => true,
         _ => return Err(USAGE.into()),
     };
+    let choices = with_vocals(&selected, &profiles);
     let files = ar
         .manifest
         .files
         .iter()
-        .filter(|f| included(f, &selected, managed, gpu))
+        .filter(|f| included(f, &choices, managed, gpu))
         .collect::<Vec<_>>();
-    let selection = variant_id(&ar.stamp, &selected, managed, gpu)?;
+    let selection = variant_id(&ar.stamp, &choices, managed, gpu)?;
     let mut release = selection.clone();
     fs::create_dir_all(&releases)?;
     fs::create_dir_all(&cache)?;
@@ -867,8 +999,9 @@ fn install(args: &[OsString]) -> Result<()> {
     {
         release = active.to_owned();
     }
+    let partials = download::Partials::new(&cache, &key, &ar.stamp);
     let mut version = releases.join(&release);
-    if !complete(&version, &ar.stamp, &files)? {
+    if !complete(&version, &ar.stamp, &files, progress)? {
         if version.exists() {
             use ring::rand::{SecureRandom, SystemRandom};
             let mut nonce = [0u8; 32];
@@ -896,8 +1029,17 @@ fn install(args: &[OsString]) -> Result<()> {
         let existing = download::Existing::new(&home, &profile, &old);
         let mut missing = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        for f in &files {
-            let known = !seen.insert(f.hash.clone()) || existing.restore(&cache, work, f)?;
+        for (index, f) in files.iter().enumerate() {
+            progress.check()?;
+            if index % 16 == 0 {
+                progress.report(
+                    "Checking cached resources".into(),
+                    index as u64,
+                    files.len() as u64,
+                );
+            }
+            let known =
+                !seen.insert(f.hash.clone()) || existing.restore(&cache, work, f, progress)?;
             if !known {
                 missing.insert(f.hash.clone());
             }
@@ -909,8 +1051,17 @@ fn install(args: &[OsString]) -> Result<()> {
             links,
             costs.into_iter(),
         )?;
-        if free_space(&home)? < needed {
-            return Err("Insufficient disk space for this version.".into());
+        partials.prepare(&ar.manifest, &files, &missing)?;
+        let (_, scratch, saved) = download::costs(&ar.manifest, &files, &missing, &partials);
+        let needed = needed.saturating_sub(saved) + scratch;
+        let available = free_space(&home)?;
+        if available < needed {
+            return Err(format!(
+                "Insufficient disk space. Required: {:.1} MB. Available: {:.1} MB.",
+                needed as f64 / 1e6,
+                available as f64 / 1e6
+            )
+            .into());
         }
         fs::create_dir(stage.path().join("bin"))?;
         if !already_cached {
@@ -928,13 +1079,19 @@ fn install(args: &[OsString]) -> Result<()> {
             &mut missing,
             &cache,
             work,
+            progress,
+            &partials,
         )?;
-        for f in &files {
+        for (index, f) in files.iter().enumerate() {
+            progress.check()?;
+            if index % 16 == 0 {
+                progress.report("Installing files".into(), index as u64, files.len() as u64);
+            }
             let blob = if missing.remove(&f.hash) {
                 if f.pack.is_some() || f.url.is_some() {
                     return Err("Missing release resource.".into());
                 }
-                unpack(&mut ar.file, ar.data, f, &cache, work)?
+                unpack(&mut ar.file, ar.data, f, &cache, work, progress)?
             } else {
                 cache.join(&f.hash)
             };
@@ -942,6 +1099,8 @@ fn install(args: &[OsString]) -> Result<()> {
             fs::create_dir_all(dest.parent().unwrap())?;
             materialize(&blob, &dest, links)?;
         }
+        progress.commit()?;
+        progress.report("Activating installation".into(), 0, 0);
         fs::rename(stage.path(), &version)?;
         if let Err(error) = verify_startup(&version) {
             if let Err(cleanup) = fs::rename(&version, stage.path()) {
@@ -955,7 +1114,11 @@ fn install(args: &[OsString]) -> Result<()> {
     } else if old["release"].as_str() != Some(release.as_str()) {
         verify_startup(&version)?;
     }
-    let mut active = serde_json::json!({"release":release,"selection":selection,"version":ar.manifest.version,"modules":selected,"managed_host":managed,"cuda":gpu});
+    partials.prepare(&ar.manifest, &[], &BTreeSet::new())?;
+    partials.finish();
+    progress.commit()?;
+    progress.report("Activating installation".into(), 0, 0);
+    let mut active = serde_json::json!({"release":release,"selection":selection,"version":ar.manifest.version,"modules":selected,"vocal_profiles":profiles,"managed_host":managed,"cuda":gpu});
     let pending = retired::pending(&releases, &release, &old);
     if !pending.is_empty() {
         active["retired"] = serde_json::Value::Array(pending);
@@ -965,7 +1128,11 @@ fn install(args: &[OsString]) -> Result<()> {
         &profile,
         &version,
         &files,
-        device,
+        if device == "installed" {
+            "auto"
+        } else {
+            device
+        },
         &old,
         &serde_json::to_vec_pretty(&active)?,
     )?;
@@ -994,6 +1161,82 @@ pub fn default_home(profile: &Path) -> Result<PathBuf> {
     Ok(home)
 }
 
+#[derive(Default)]
+pub struct InstallProgress {
+    phase: std::sync::atomic::AtomicU8,
+    display: std::sync::Mutex<(String, Option<f32>)>,
+}
+
+struct InstallReader<'a, R> {
+    source: R,
+    progress: &'a InstallProgress,
+}
+
+impl<R: Read> Read for InstallReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.progress.check().map_err(io::Error::other)?;
+        self.source.read(buffer)
+    }
+}
+
+impl InstallProgress {
+    fn reader<R: Read>(&self, source: R) -> InstallReader<'_, R> {
+        InstallReader {
+            source,
+            progress: self,
+        }
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.phase.compare_exchange(
+            0,
+            1,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        self.phase.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.phase.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            return Err("Installation cancelled.".into());
+        }
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<()> {
+        let _ = self.phase.compare_exchange(
+            0,
+            2,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.check()
+    }
+
+    fn report(&self, label: String, done: u64, total: u64) {
+        let fraction = (total > 0).then(|| (done.min(total) as f64 / total as f64) as f32);
+        *self.display.lock().unwrap() = (label, fraction);
+    }
+
+    pub fn snapshot(&self) -> (String, Option<f32>) {
+        if self.phase.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            return ("Cancelling installation…".into(), None);
+        }
+        self.display.lock().unwrap().clone()
+    }
+}
+
+pub fn run_with_progress(
+    args: &[OsString],
+    progress: &InstallProgress,
+) -> std::result::Result<(), String> {
+    install(args, progress).map_err(|e| e.to_string())
+}
+
 pub fn run(args: &[OsString]) -> std::result::Result<(), String> {
-    install(args).map_err(|e| e.to_string())
+    run_with_progress(args, &InstallProgress::default())
 }

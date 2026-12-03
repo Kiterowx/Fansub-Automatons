@@ -88,6 +88,14 @@ fn interpolate(
 }
 
 pub fn restore(image: &RgbImage, mask: &GrayImage) -> Result<RgbImage, String> {
+    restore_with(image, mask, &crate::Progress::default())
+}
+
+pub(crate) fn restore_with(
+    image: &RgbImage,
+    mask: &GrayImage,
+    progress: &crate::Progress,
+) -> Result<RgbImage, String> {
     if image.dimensions() != mask.dimensions() {
         return Err("Mask and image dimensions differ.".into());
     }
@@ -116,6 +124,9 @@ pub fn restore(image: &RgbImage, mask: &GrayImage) -> Result<RgbImage, String> {
             exterior[i] = true;
         }
     }
+    let total = holes.iter().chain(&exterior).filter(|&&v| v).count() as u64;
+    progress.stage("Inpainting with Telea", total, false)?;
+    let mut filled = 0u64;
     let mut out = image.clone();
     for paint in [false, true] {
         let pending = if paint { &mut holes } else { &mut exterior };
@@ -151,6 +162,10 @@ pub fn restore(image: &RgbImage, mask: &GrayImage) -> Result<RgbImage, String> {
                         interpolate(&out, i, stride, pending, &times);
                 }
                 pending[i] = false;
+                filled += 1;
+                if filled % 4096 == 0 {
+                    progress.step(filled)?;
+                }
                 front.push(Reverse((t.to_bits(), order, i)));
                 order += 1;
             }

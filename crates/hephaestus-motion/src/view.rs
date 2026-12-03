@@ -1,4 +1,4 @@
-use super::{Point, Quad, Row, Selection, Session, tracker};
+use super::{Point, Quad, Row, Selection, Session, Tracking, tracker};
 use gpui::{
     App, Application, Bounds, ContentMask, Context, FocusHandle, KeyDownEvent, MouseButton,
     PathBuilder, Pixels, RenderImage, Window, WindowBounds, WindowOptions, canvas, div, fill,
@@ -11,26 +11,68 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 type Output = Rc<RefCell<Result<Value, String>>>;
 type Screen = gpui::Point<Pixels>;
+enum Drag {
+    Corner(usize, Point, Quad),
+    Region(Point, Quad),
+    Exclusion,
+}
+
+fn weak(row: Option<Row>) -> bool {
+    row.is_none_or(|r| r.inliers < 10 || r.rmse > 1.2)
+}
+
+fn shifted(quad: Quad, delta: Point, size: [u32; 2]) -> Quad {
+    let d: Point = std::array::from_fn(|k| {
+        let low = quad.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min);
+        let high = quad.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max);
+        let max = f64::from(size[k] - 1) - high;
+        if -low <= max {
+            delta[k].clamp(-low, max)
+        } else {
+            0.
+        }
+    });
+    quad.map(|p| [p[0] + d[0], p[1] + d[1]])
+}
+
+fn nearest(keys: &BTreeMap<usize, Quad>, index: usize) -> (usize, Quad) {
+    keys.range(..=index)
+        .next_back()
+        .into_iter()
+        .chain(keys.range(index..).next())
+        .min_by_key(|(i, _)| index.abs_diff(**i))
+        .map(|(&i, &quad)| (i, quad))
+        .expect("Motion requires a reference frame")
+}
+
 struct View {
     session: Arc<Session>,
     frame: Arc<RenderImage>,
     index: usize,
     quad: Quad,
+    borrowed_reference: Option<usize>,
     selection: Selection,
     rows: Option<Arc<Vec<Row>>>,
     viewport: Rc<Cell<Bounds<Pixels>>>,
     timeline: Rc<Cell<Bounds<Pixels>>>,
-    handle: Option<usize>,
+    handle: Option<Drag>,
+    moving: bool,
+    sensitivity: usize,
+    cached: Option<Arc<Tracking>>,
+    requested: usize,
+    seeking: bool,
+    scrubbing: bool,
     picked: Option<Vec<Point>>,
     excluding: bool,
     busy: bool,
     cancelled: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
     error: String,
     focus: FocusHandle,
     editing_name: Option<String>,
@@ -89,7 +131,17 @@ fn stroke(points: impl IntoIterator<Item = Screen>, closed: bool, color: u32, wi
     }
 }
 impl View {
+    fn invalidate(&mut self) {
+        self.rows = None;
+        self.error.clear();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.busy && event.keystroke.key == "escape" {
+            self.cancelled.store(true, Ordering::Relaxed);
+            cx.notify();
+            return;
+        }
         let Some(text) = &mut self.editing_name else {
             if self.picked.is_some() {
                 match event.keystroke.key.as_str() {
@@ -102,6 +154,15 @@ impl View {
                 }
                 self.error.clear();
                 cx.notify();
+            } else {
+                match event.keystroke.key.as_str() {
+                    "left" => self.seek(self.requested.saturating_sub(1), cx),
+                    "right" => self.seek(
+                        (self.requested + 1).min(self.session.request.centers_ms.len() - 1),
+                        cx,
+                    ),
+                    _ => {}
+                }
             }
             return;
         };
@@ -146,27 +207,75 @@ impl View {
         })
     }
     fn seek(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.busy || index == self.index {
+        if self.busy {
             return;
         }
-        match self.session.image(index) {
-            Ok(frame) => {
-                self.frame = frame;
-                self.index = index;
-                self.picked = None;
-                if let Some(q) = self.selection.keys.get(&index) {
-                    self.quad = *q;
-                } else if let Some(rows) = &self.rows {
-                    self.quad = rows[index].corners;
-                }
-                self.error.clear();
-            }
-            Err(e) => self.error = e,
+        self.requested = index;
+        if self.seeking || index == self.index {
+            return;
         }
+        self.seeking = true;
+        self.handle = None;
+        let session = self.session.clone();
+        let image = cx
+            .background_executor()
+            .spawn(async move { session.image(index) });
+        cx.spawn(async move |view, cx| {
+            let image = image.await;
+            let _ = view.update(cx, |v, cx| {
+                v.seeking = false;
+                if v.requested != index {
+                    v.seek(v.requested, cx);
+                } else {
+                    match image {
+                        Ok(frame) => {
+                            cx.drop_image(std::mem::replace(&mut v.frame, frame), None);
+                            v.index = index;
+                            v.picked = None;
+                            let (anchor, quad) = nearest(&v.selection.keys, index);
+                            let row = v.cached.as_ref().and_then(|track| {
+                                if track.selection.planar != v.selection.planar
+                                    || track.selection.exclude != v.selection.exclude
+                                    || nearest(&track.selection.keys, index) != (anchor, quad)
+                                {
+                                    return None;
+                                }
+                                if track.selection.stability == v.selection.stability
+                                    && let Ok(rows) = &track.rows
+                                {
+                                    return Some(rows[index]);
+                                }
+                                track.measured[index]
+                            });
+                            v.quad = if anchor == index {
+                                quad
+                            } else {
+                                row.map_or(quad, |r| r.corners)
+                            };
+                            v.borrowed_reference =
+                                (anchor != index && row.is_none()).then_some(anchor);
+                            v.error.clear();
+                        }
+                        Err(e) => {
+                            v.requested = v.index;
+                            v.error = e;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
+    fn scrub(&mut self, position: Screen, cx: &mut Context<Self>) {
+        let b = self.timeline.get();
+        let t = f32::from(position.x - b.origin.x) / f32::from(b.size.width).max(1.);
+        let count = self.session.request.centers_ms.len();
+        self.seek((t.clamp(0., 1.) * (count - 1) as f32).round() as usize, cx);
+    }
     fn compute(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.seeking {
             return;
         }
         if let Some(points) = &self.picked {
@@ -174,28 +283,70 @@ impl View {
                 return;
             };
             self.quad = quad;
+            self.borrowed_reference = None;
             self.selection.keys.insert(self.index, quad);
             self.picked = None;
             self.rows = None;
         }
         self.busy = true;
+        self.cancelled.store(false, Ordering::Relaxed);
+        self.done.store(0, Ordering::Relaxed);
+        let done = self.done.clone();
+        cx.spawn(async move |view, cx| {
+            let mut last = 0;
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                if !matches!(
+                    view.update(cx, |v, cx| {
+                        let current = v.done.load(Ordering::Relaxed);
+                        if current != last {
+                            last = current;
+                            cx.notify();
+                        }
+                        v.busy
+                    }),
+                    Ok(true)
+                ) {
+                    break;
+                }
+            }
+        })
+        .detach();
         self.error.clear();
         let (session, selection, cancelled) = (
             self.session.clone(),
             self.selection.clone(),
             self.cancelled.clone(),
         );
-        let job = cx
-            .background_executor()
-            .spawn(async move { session.track(&selection, &cancelled) });
+        let previous = self.cached.clone();
+        let job = cx.background_executor().spawn(async move {
+            session.track(&selection, previous.as_deref(), &cancelled, &done)
+        });
         cx.spawn(async move |view, cx| {
             let result = job.await;
             let _ = view.update(cx, |v, cx| {
                 v.busy = false;
                 match result {
-                    Ok(rows) => {
-                        v.quad = rows[v.index].corners;
-                        v.rows = Some(Arc::new(rows));
+                    Ok(track) => {
+                        if v.cancelled.load(Ordering::Relaxed) {
+                            v.error = "Tracking canceled.".into();
+                        } else {
+                            match &track.rows {
+                                Ok(rows) => {
+                                    v.quad = rows[v.index].corners;
+                                    v.borrowed_reference = None;
+                                    v.rows = Some(rows.clone());
+                                }
+                                Err(e) => {
+                                    v.rows = None;
+                                    v.error = e.clone();
+                                }
+                            }
+
+                            v.cached = Some(Arc::new(track));
+                        }
                     }
                     Err(e) => {
                         v.rows = None;
@@ -302,16 +453,49 @@ impl Render for View {
             self.index,
             self.selection.keys.keys().copied().collect::<Vec<_>>(),
         );
-        let rows = self.rows.clone();
+        let cached = self.cached.clone();
+        let selected = self.requested;
         let timeline = canvas(
             move |b, _, _| bar.set(b),
             move |b, _, w, _| {
                 w.paint_quad(fill(b, rgb(0x393e45)));
                 let x = |i: usize| b.origin.x + b.size.width * (i as f32 / (count - 1) as f32);
-                if let Some(rows) = rows {
+                if let Some(track) = cached {
+                    let rows = &track.measured;
+                    let width = b.size.width / (count - 1) as f32;
+                    let mut start = 0;
+                    while start < count {
+                        if !weak(rows[start]) {
+                            start += 1;
+                            continue;
+                        }
+                        let interpolated = rows[start].is_none();
+                        let mut end = start + 1;
+                        while end < count && weak(rows[end]) && rows[end].is_none() == interpolated
+                        {
+                            end += 1;
+                        }
+                        let left = (x(start) - width * 0.5)
+                            .max(b.origin.x)
+                            .min(b.right() - px(1.));
+                        let right = (x(end - 1) + width * 0.5).min(b.right());
+                        w.paint_quad(fill(
+                            Bounds::new(
+                                point(left, b.origin.y),
+                                size((right - left).max(px(1.)), b.size.height),
+                            ),
+                            rgb(if interpolated { 0x96454a } else { 0x805c33 }),
+                        ));
+                        start = end;
+                    }
                     stroke(
                         rows.iter().enumerate().map(|(i, r)| {
-                            point(x(i), b.bottom() - b.size.height * (r.inliers as f32 / 48.))
+                            point(
+                                x(i),
+                                b.bottom()
+                                    - b.size.height
+                                        * (r.map_or(0, |v| v.inliers) as f32 / 48.).min(1.),
+                            )
                         }),
                         false,
                         0x65c5ac,
@@ -325,7 +509,10 @@ impl Render for View {
                     ));
                 }
                 stroke(
-                    [point(x(index), b.origin.y), point(x(index), b.bottom())],
+                    [
+                        point(x(selected), b.origin.y),
+                        point(x(selected), b.bottom()),
+                    ],
                     false,
                     0xffffff,
                     w,
@@ -335,7 +522,20 @@ impl Render for View {
         .size_full();
         let absolute = self.session.request.start_frame as usize + index;
         let status = if self.busy {
-            "Analyzing…".into()
+            if self.cancelled.load(Ordering::Relaxed) {
+                "Stopping tracking...".into()
+            } else {
+                format!(
+                    "Tracking {} / {} frames",
+                    self.done.load(Ordering::Relaxed),
+                    count
+                )
+            }
+        } else if self.seeking {
+            format!(
+                "Loading frame {}",
+                self.session.request.start_frame as usize + selected
+            )
         } else if !self.error.is_empty() {
             self.error.clone()
         } else if let Some(points) = &self.picked {
@@ -357,6 +557,21 @@ impl Render for View {
                     r.inliers, r.rmse
                 )
             }
+        } else if self.selection.keys.contains_key(&index) {
+            format!("Frame {absolute} · Reference frame")
+        } else if self.cached.as_ref().is_some_and(|track| {
+            track.measured[index].is_none()
+                && track.selection.keys == self.selection.keys
+                && track.selection.planar == self.selection.planar
+                && track.selection.exclude == self.selection.exclude
+                && track.selection.stability == self.selection.stability
+        }) {
+            format!("Frame {absolute} · No measurement. Set a reference here.")
+        } else if let Some(anchor) = self.borrowed_reference {
+            format!(
+                "Frame {absolute} · Outline from reference {}",
+                self.session.request.start_frame as usize + anchor
+            )
         } else {
             format!("Frame {absolute} · Adjust the four corners")
         };
@@ -379,7 +594,7 @@ impl Render for View {
                             |v, _, _, cx| {
                                 if !v.busy {
                                     v.selection.planar = false;
-                                    v.rows = None;
+                                    v.invalidate();
                                     cx.notify();
                                 }
                             },
@@ -390,7 +605,7 @@ impl Render for View {
                             |v, _, _, cx| {
                                 if !v.busy {
                                     v.selection.planar = true;
-                                    v.rows = None;
+                                    v.invalidate();
                                     cx.notify();
                                 }
                             },
@@ -400,6 +615,7 @@ impl Render for View {
                         |v, _, _, cx| {
                             if !v.busy {
                                 v.excluding = !v.excluding;
+                                v.moving = false;
                                 v.picked = None;
                                 cx.notify();
                             }
@@ -410,7 +626,7 @@ impl Render for View {
                             if !v.busy {
                                 v.selection.exclude = None;
                                 v.excluding = false;
-                                v.rows = None;
+                                v.invalidate();
                                 cx.notify();
                             }
                         },
@@ -418,6 +634,7 @@ impl Render for View {
                     .child(button("Pick four corners", self.picked.is_some()).on_click(cx.listener(
                         |v, _, w, cx| {
                             if !v.busy {
+                                v.moving = false;
                                 v.picked = if v.picked.is_some() { None } else { Some(Vec::with_capacity(4)) };
                                 v.excluding = false;
                                 v.error.clear();
@@ -478,7 +695,7 @@ impl Render for View {
                                     cx.listener(move |v, _, _, cx| {
                                         if !v.busy && v.selection.stability != value {
                                             v.selection.stability = value;
-                                            v.rows = None;
+                                            v.invalidate();
                                             cx.notify();
                                         }
                                     }),
@@ -487,6 +704,23 @@ impl Render for View {
                         )
                     }),
             )
+            .child(div().flex().gap_2().items_center()
+                .child(button("Move region", self.moving).on_click(cx.listener(|v, _, _, cx| {
+                    if !v.busy && !v.seeking {
+                        v.moving = !v.moving;
+                        v.excluding = false;
+                        v.picked = None;
+                        v.handle = None;
+                        cx.notify();
+                    }
+                })))
+                .child("Drag sensitivity")
+                .children([("25%", 25), ("50%", 50), ("100%", 100), ("200%", 200)].into_iter().map(|(label, gain)| {
+                    button(label, self.sensitivity == gain).on_click(cx.listener(move |v, _, _, cx| {
+                        v.sensitivity = gain;
+                        cx.notify();
+                    }))
+                })))
             .child(
                 div()
                     .flex_1()
@@ -495,15 +729,15 @@ impl Render for View {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| {
-                            if v.busy {
+                            if v.busy || v.seeking {
                                 return;
                             }
+                            let (origin, scale) = fit(v.viewport.get(), v.session.size);
+                            let [width, height] = v.session.size;
+                            let area = Bounds::new(origin, size(px(width as f32 * scale), px(height as f32 * scale)));
+                            if !area.contains(&e.position) { return; }
                             let p = v.locate(e.position);
                             if v.picked.is_some() {
-                                let (o, scale) = fit(v.viewport.get(), v.session.size);
-                                let [w_px, h_px] = v.session.size;
-                                let area = Bounds::new(o, size(px(w_px as f32 * scale), px(h_px as f32 * scale)));
-                                if !area.contains(&e.position) { return; }
                                 let points = v.picked.as_mut().unwrap();
                                 if points.len() < 4 {
                                     points.push(p);
@@ -518,11 +752,14 @@ impl Render for View {
                                 }
                             } else if v.excluding {
                                 v.selection.exclude = Some([p, p]);
-                                v.rows = None;
-                                v.handle = Some(4);
+                                v.invalidate();
+                                v.handle = Some(Drag::Exclusion);
                                 cx.notify();
+                            } else if v.moving {
+                                if tracker::contains(v.quad, p) {
+                                    v.handle = Some(Drag::Region(p, v.quad));
+                                }
                             } else {
-                                let (_, scale) = fit(v.viewport.get(), v.session.size);
                                 v.handle = (0..4)
                                     .min_by(|&a, &b| {
                                         let distance = |i: usize| {
@@ -534,7 +771,7 @@ impl Render for View {
                                         (v.quad[i][0] - p[0]).hypot(v.quad[i][1] - p[1])
                                             * f64::from(scale)
                                             < 18.
-                                    });
+                                    }).map(|i| Drag::Corner(i, p, v.quad));
                             }
                         }),
                     )
@@ -551,29 +788,35 @@ impl Render for View {
                             return;
                         }
                         let p = v.locate(e.position);
-                        if let Some(i) = v.handle {
-                            if i == 4 {
-                                if let Some(rect) = &mut v.selection.exclude {
-                                    rect[1] = p;
+                        if let Some(drag) = &v.handle {
+                            let gain = v.sensitivity as f64 / 100.;
+                            let delta = |a: Point| [(p[0] - a[0]) * gain, (p[1] - a[1]) * gain];
+                            let q = match *drag {
+                                Drag::Exclusion => {
+                                    if let Some(rect) = &mut v.selection.exclude { rect[1] = p; }
+                                    cx.notify();
+                                    return;
                                 }
-                            } else {
-                                let mut q = v.quad;
-                                q[i] = p;
-                                if tracker::valid_region(q, v.session.size) {
-                                    v.quad = q;
-                                    v.selection.keys.insert(v.index, q);
-                                    v.rows = None;
+                                Drag::Region(a, quad) => shifted(quad, delta(a), v.session.size),
+                                Drag::Corner(i, a, mut quad) => {
+                                    let d = delta(a);
+                                    for k in 0..2 {
+                                        quad[i][k] = (quad[i][k] + d[k]).clamp(0., f64::from(v.session.size[k] - 1));
+                                    }
+                                    quad
                                 }
+                            };
+                            if q != v.quad && tracker::valid_region(q, v.session.size) {
+                                v.quad = q;
+                                v.borrowed_reference = None;
+                                v.selection.keys.insert(v.index, q);
+                                v.invalidate();
+                                cx.notify();
                             }
-                            cx.notify();
                         }
                     }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|v, _, _, _| {
-                            v.handle = None;
-                        }),
-                    )
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.handle = None))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.handle = None))
                     .child(image),
             )
             .child(
@@ -582,8 +825,21 @@ impl Render for View {
                     .gap_3()
                     .items_center()
                     .child(loupes)
-                    .child(status),
+                    .child(div().flex().flex_col().child(status).when(self.cached.is_some(), |labels| {
+                        labels.child(div().flex().gap_2().text_xs()
+                            .when(self.rows.is_none(), |row| row.child("Last track"))
+                            .child(div().text_color(rgb(0x65c5ac)).child("Tracked points"))
+                            .child(div().text_color(rgb(0xffb75d)).child("Weak"))
+                            .child(div().text_color(rgb(0xf39195)).child("No measurement")))
+                    })),
             )
+            .when(self.busy, |v| {
+                let fraction = self.done.load(Ordering::Relaxed) as f32 / count as f32;
+                v.child(canvas(|_, _, _| (), move |b, _, w, _| {
+                    w.paint_quad(fill(b, rgb(0x393e45)));
+                    w.paint_quad(fill(Bounds::new(b.origin, size(b.size.width * fraction.min(1.), b.size.height)), rgb(0x65c5ac)));
+                }).w_full().h(px(4.)))
+            })
             .child(
                 div()
                     .h(px(25.))
@@ -591,16 +847,15 @@ impl Render for View {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|v, e: &gpui::MouseDownEvent, _, cx| {
-                            let b = v.timeline.get();
-                            let t = f32::from(e.position.x - b.origin.x)
-                                / f32::from(b.size.width).max(1.);
-                            v.seek(
-                                (t.clamp(0., 1.) * (v.session.request.centers_ms.len() - 1) as f32)
-                                    .round() as usize,
-                                cx,
-                            );
+                            v.scrubbing = !v.busy;
+                            v.scrub(e.position, cx);
                         }),
                     )
+                    .on_mouse_move(cx.listener(|v, e: &gpui::MouseMoveEvent, _, cx| {
+                        if e.dragging() && v.scrubbing { v.scrub(e.position, cx); }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.scrubbing = false))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.scrubbing = false))
                     .child(timeline),
             )
             .child(
@@ -609,27 +864,40 @@ impl Render for View {
                     .gap_2()
                     .child(
                         button("Previous", false).on_click(
-                            cx.listener(|v, _, _, cx| v.seek(v.index.saturating_sub(1), cx)),
+                            cx.listener(|v, _, _, cx| v.seek(v.requested.saturating_sub(1), cx)),
                         ),
                     )
                     .child(
                         button("Next", false).on_click(cx.listener(|v, _, _, cx| {
                             v.seek(
-                                (v.index + 1).min(v.session.request.centers_ms.len() - 1),
+                                (v.requested + 1).min(v.session.request.centers_ms.len() - 1),
                                 cx,
                             )
                         })),
                     )
+                    .child(button("Next weak span", false).on_click(cx.listener(|v, _, _, cx| {
+                        if let Some(track) = &v.cached {
+                            let rows = &track.measured;
+                            let mut spans = (0..rows.len()).filter(|&i| weak(rows[i]) && (i == 0 || !weak(rows[i-1])));
+                            let next = spans.clone().find(|&i| i > v.requested).or_else(|| spans.next());
+                            if let Some(i) = next { v.seek(i, cx); }
+                            else { v.error = "No weak spans in this track.".into(); cx.notify(); }
+                        }
+                    })))
                     .child(button("Set reference frame", false).on_click(cx.listener(
                         |v, _, _, cx| {
-                            if !v.busy && v.picked.is_none() {
+                            if !v.busy && !v.seeking && v.picked.is_none() {
                                 v.selection.keys.insert(v.index, v.quad);
-                                v.rows = None;
+                                v.borrowed_reference = None;
+                                v.invalidate();
                                 cx.notify();
                             }
                         },
                     )))
                     .child(div().flex_1())
+                    .when(self.busy, |row| row.child(button("Stop", true).on_click(cx.listener(|v, _, _, cx| {
+                        v.cancelled.store(true, Ordering::Relaxed); cx.notify();
+                    }))))
                     .child(button("Cancel", false).on_click(|_, w, _| w.remove_window()))
                     .child(
                         button("Track", self.rows.is_none())
@@ -637,13 +905,13 @@ impl Render for View {
                     )
                     .child(button("Apply", self.rows.is_some()).on_click(cx.listener(
                         |v, _, w, _| {
-                            if !v.busy && v.picked.is_none()
-                                && let Some(rows) = &v.rows
+                            if !v.busy && !v.seeking && v.picked.is_none()
+                                && v.rows.is_some() && let Some(track) = &v.cached
                             {
                                 if let Some(name) = v.editing_name.take() {
                                     v.selection.name = name;
                                 }
-                                *v.result.borrow_mut() = v.session.record(rows, &v.selection);
+                                *v.result.borrow_mut() = v.session.record(track, &v.selection.name);
                                 w.remove_window();
                             }
                         },
@@ -687,25 +955,37 @@ pub(super) fn edit(session: Arc<Session>, frame: Arc<RenderImage>) -> Result<Val
         let result = output.clone();
         let opened = cx.open_window(options, move |w, cx| {
             w.set_window_title("Hephaestus · Motion");
-            cx.new(|ctx| View {
-                session,
-                frame,
-                quad,
-                index,
-                selection,
-                rows: None,
-                viewport: Default::default(),
-                timeline: Default::default(),
-                handle: None,
-                picked: None,
-                excluding: false,
-                busy: false,
-                cancelled: Default::default(),
-                error: String::new(),
-                focus: ctx.focus_handle(),
-                editing_name: None,
-                select_name: false,
-                result,
+            cx.new(|ctx| {
+                let focus = ctx.focus_handle();
+                w.focus(&focus);
+                View {
+                    session,
+                    frame,
+                    quad,
+                    borrowed_reference: None,
+                    index,
+                    selection,
+                    rows: None,
+                    viewport: Default::default(),
+                    timeline: Default::default(),
+                    handle: None,
+                    moving: false,
+                    sensitivity: 100,
+                    cached: None,
+                    requested: index,
+                    seeking: false,
+                    scrubbing: false,
+                    picked: None,
+                    excluding: false,
+                    busy: false,
+                    cancelled: Default::default(),
+                    done: Default::default(),
+                    error: String::new(),
+                    focus,
+                    editing_name: None,
+                    select_name: false,
+                    result,
+                }
             })
         });
         match opened {

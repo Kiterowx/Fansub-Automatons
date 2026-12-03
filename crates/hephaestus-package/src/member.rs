@@ -3,7 +3,7 @@ use ring::digest::{Context, SHA256};
 use std::{
     ffi::OsString,
     fs::File,
-    io::{Read, Write},
+    io::Read,
     os::windows::{ffi::OsStringExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -13,7 +13,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 pub(super) fn extract(
     reader: &mut dyn Read,
     file: &mut File,
-    work: &Path,
+    path: &Path,
     member: &str,
     archive_size: u64,
     archive_sha256: &str,
@@ -22,9 +22,6 @@ pub(super) fn extract(
     if member != "scxvid.exe" || archive_size > 16 << 20 {
         return Err("Unsupported external archive.".into());
     }
-    let directory = tempfile::tempdir_in(work)?;
-    let path = directory.path().join("keyframes.7z");
-    let mut archive = File::create(&path)?;
     let mut hash = Context::new(&SHA256);
     let mut copied = 0;
     let mut buffer = [0; 32 * 1024];
@@ -38,9 +35,7 @@ pub(super) fn extract(
             return Err("Unexpected archive length.".into());
         }
         hash.update(&buffer[..count]);
-        archive.write_all(&buffer[..count])?;
     }
-    drop(archive);
     if copied != archive_size
         || !hex::encode(hash.finish().as_ref()).eq_ignore_ascii_case(archive_sha256)
     {

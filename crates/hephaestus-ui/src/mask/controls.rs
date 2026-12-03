@@ -46,9 +46,7 @@ impl NumberEditor for View {
                     data.sensitivity = value.round() as u8;
                     let region = &mut data.regions[self.active];
                     region.ink = None;
-                    region.repaired = None;
-                    region.patch = None;
-                    region.rendered = None;
+                    region.invalidate_patch();
                     self.ink_edited[self.active] = false;
                     if self.tool == Tool::Patch {
                         self.process("preview", w, cx);
@@ -333,9 +331,7 @@ impl View {
                                 if !v.ink_edited[i] {
                                     r.ink = None;
                                 }
-                                r.repaired = None;
-                                r.patch = None;
-                                r.rendered = None;
+                                r.invalidate_patch();
                             }
                             v.refresh();
                             cx.notify();

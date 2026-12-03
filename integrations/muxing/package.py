@@ -16,7 +16,8 @@ SOURCE = Path(__file__).resolve().parent
 MPV = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-x86_64-20261111-git-bcde6b93cc.7z"
 COPYRIGHT = "https://raw.githubusercontent.com/mpv-player/mpv/bcde6b93cca4d128d84e1a60d1a6db2cd81c889e/"
 VC_RUNTIME = {"msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
-INSTALLED_SHA256 = "eefd30349fa8d985f951c8ee90c56cc645ae1e5895619d68ddc5dee4888e2d73"
+INSTALLED_SHA256 = "e6a3cbcc769940db0178cac6140a4e3d1961cb7c744024a4c7601696a8822570"
+TMDB_MODULE = "muxtools/muxing/tmdb.py"
 PROJECT_FILES = {
     "providers/muxing/release.py": SOURCE / "release.py",
     "licenses/muxing/LICENSE": SOURCE / "LICENSE",
@@ -36,6 +37,23 @@ DOWNLOADS = {
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def tmdb_module(source, output):
+    digest = sha256(source)
+    expected = "06ba021640d7e3089f5a1f0a63ae019ddbc45beb66f9ca9ce0fc8440101966c3"
+    if digest == expected:
+        return source
+    if digest != "66dcf848f7b16239d21c48ce3478b7c521b2a29735f4293d5af1ee7eb9c6e890":
+        raise ValueError("Unrecognized muxtools TMDB module.")
+    data = re.sub(rb"(?m)^(?:#[^\n]*\n)*API_KEY = [^\n]+\n", b"", source.read_bytes())
+    data = b"from os import environ\n" + data.replace(
+        b'f"Bearer {API_KEY}"', b'"Bearer " + environ["TMDB_READ_ACCESS_TOKEN"]')
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("TMDB module checksum mismatch.")
+    target = output.resolve().with_name(output.name + ".tmdb.py")
+    target.write_bytes(data)
+    return target
 
 
 def python_library(source, output):
@@ -109,6 +127,8 @@ def installed_files(root, output):
         files.pop(path, None)
     stdlib = "providers/muxing/runtime/python313.zip"
     files[stdlib] = python_library(files[stdlib], output)
+    tmdb = f"providers/muxing/runtime/Lib/site-packages/{TMDB_MODULE}"
+    files[tmdb] = tmdb_module(files[tmdb], output)
     if distribution_hash(files) != INSTALLED_SHA256:
         raise ValueError("The installed muxing component differs from the release inventory.")
     files.update(PROJECT_FILES)
@@ -161,6 +181,8 @@ def main():
         if distribution_hash(files) != expected["sha256"]:
             raise ValueError(f"Package contents differ from the release: {name}")
         for path, source in files.items():
+            if name == "muxtools" and path == TMDB_MODULE:
+                source = tmdb_module(source, args.output)
             add(runtime + "Lib/site-packages/" + path, source)
 
     python = cache / "python"

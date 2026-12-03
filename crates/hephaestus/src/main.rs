@@ -108,7 +108,15 @@ fn run() -> Result<(), String> {
         None => {
             let profile = PathBuf::from(env::var_os("APPDATA").ok_or("Aegisub profile location is unavailable.")?).join("Aegisub");
             let home = hephaestus_package::default_home(&profile).map_err(|e| e.to_string())?;
-            hephaestus_ui::install::open(home, profile)
+            hephaestus_ui::install::open(hephaestus_ui::install::InstallWindow::Setup {
+                home,
+                profile,
+            })
+        }
+        Some((cmd, [flag, rest @ ..])) if cmd == "install" && flag == "--progress-window" => {
+            hephaestus_ui::install::open(hephaestus_ui::install::InstallWindow::Progress(
+                rest.to_vec(),
+            ))
         }
         Some((cmd, rest)) if cmd == "install" => hephaestus_package::run(rest),
         Some((cmd, rest)) if cmd == "open-aegisub" => {
@@ -146,7 +154,11 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
-            ExitCode::FAILURE
+            if message == "Installation cancelled." {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

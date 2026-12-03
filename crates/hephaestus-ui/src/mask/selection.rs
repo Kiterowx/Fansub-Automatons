@@ -195,15 +195,21 @@ impl View {
             self.edge_width,
         ) {
             Ok(mask) => {
-                let r = &mut self.data.as_mut().unwrap().regions[self.active];
+                let data = self.data.as_mut().unwrap();
+                let r = &mut data.regions[self.active];
                 let previous = Change {
                     mask: std::mem::replace(&mut r.mask, mask),
                     ink: r.ink.clone(),
                     points: r.prompts.clone(),
                     bounds: r.bounds,
                     ink_edited: self.ink_edited[self.active],
+                    ink_sensitivity: data.sensitivity,
+                    classic_ink: data.profile == "autogrask-classic",
                     sensitivity: None,
                 };
+                if !self.ink_edited[self.active] {
+                    r.ink = None;
+                }
                 if let Some(ink) = &mut r.ink {
                     for (v, &m) in ink.iter_mut().zip(r.mask.iter()) {
                         if m == 0 {
@@ -211,9 +217,7 @@ impl View {
                         }
                     }
                 }
-                r.patch = None;
-                r.repaired = None;
-                r.rendered = None;
+                r.invalidate_patch();
                 self.save_change(previous);
                 self.clear_lasso();
                 self.refresh();

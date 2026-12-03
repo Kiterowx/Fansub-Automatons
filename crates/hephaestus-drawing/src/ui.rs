@@ -7,23 +7,34 @@ use gpui::{
 use serde_json::Value;
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
+struct FramePreview {
+    lines: Arc<ResultLines>,
+    original: Arc<RenderImage>,
+    rendered: Option<Arc<RenderImage>>,
+    opaque: bool,
+    status: String,
+}
+
 struct Editor {
     request: Request,
-    source: Arc<Source>,
-    input: Arc<RenderImage>,
-    result: Option<ResultLines>,
-    preview: Option<Arc<RenderImage>>,
+    frame: usize,
+    source: Option<Arc<Source>>,
+    input: Option<Arc<RenderImage>>,
+    result: Option<FramePreview>,
+    cached: BTreeMap<usize, FramePreview>,
     status: String,
     revision: Arc<AtomicU64>,
     tracing: bool,
     converting: bool,
+    completed_frames: Arc<AtomicUsize>,
     focus: gpui::FocusHandle,
     field: Option<(usize, String)>,
     menu: Option<usize>,
@@ -32,9 +43,44 @@ struct Editor {
 
 impl Editor {
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.cached.clear();
+        if self.source.is_none() {
+            self.input = None;
+        }
+        self.trace_current(cx);
+    }
+
+    fn seek(&mut self, frame: usize, cx: &mut Context<Self>) {
+        if self.frame == frame || self.converting {
+            return;
+        }
+        self.menu = None;
+        self.field = None;
+        if let Some(preview) = self.result.take() {
+            let lines = &preview.lines.lines;
+            let bytes = lines.iter().map(String::capacity).sum::<usize>()
+                + lines.capacity() * size_of::<String>();
+            if bytes <= 16 * 1024 * 1024 {
+                self.cached.insert(self.frame, preview);
+            }
+        }
+        self.frame = frame;
+        self.source = None;
+        self.input = None;
+        if let Some(preview) = self.cached.remove(&frame) {
+            self.revision.fetch_add(1, Ordering::Relaxed);
+            self.input = Some(preview.original.clone());
+            self.status = preview.status.clone();
+            self.result = Some(preview);
+            cx.notify();
+        } else {
+            self.trace_current(cx);
+        }
+    }
+
+    fn trace_current(&mut self, cx: &mut Context<Self>) {
         let id = self.revision.fetch_add(1, Ordering::Relaxed) + 1;
         self.status = "Tracing…".into();
-        self.preview = None;
         self.result = None;
         cx.notify();
         if self.tracing {
@@ -43,40 +89,71 @@ impl Editor {
         self.tracing = true;
         let revision = self.revision.clone();
         let source = self.source.clone();
-        let request = self.request.clone();
+        let input = self.input.clone();
+        let mut request = self.request.clone();
+        if self.frame > 0 {
+            request.source = request.sequence[self.frame - 1].clone();
+        }
+        request.sequence.clear();
         let task = cx.background_executor().spawn(async move {
             if revision.load(Ordering::Relaxed) != id {
                 return Err("Preview superseded.".to_owned());
             }
-            source.trace(&request).and_then(|out| {
+            let source = match source {
+                Some(source) => source,
+                None => Arc::new(Source::open(&request)?),
+            };
+            if revision.load(Ordering::Relaxed) != id {
+                return Err("Preview superseded.".to_owned());
+            }
+            let original = input.unwrap_or_else(|| preview::original(&source));
+            let result = source.trace(&request).and_then(|out| {
                 if revision.load(Ordering::Relaxed) != id {
                     return Err("Preview superseded.".to_owned());
                 }
-                let rendered = preview::rendered(&request, &out);
-                let status = format!(
+                let mut status = format!(
                     "{} lines  ·  {} nodes  ·  {} bytes",
                     out.lines.len(),
                     out.nodes,
                     out.bytes
                 );
-                Ok((out, rendered, status))
-            })
+                let rendered = match preview::rendered(&request, &out) {
+                    Ok(image) => Some(image),
+                    Err(error) => {
+                        status.push_str(&format!("  ·  ASS preview: {error}"));
+                        None
+                    }
+                };
+                Ok(FramePreview {
+                    lines: Arc::new(out),
+                    original: original.clone(),
+                    rendered,
+                    opaque: source.opaque_raster,
+                    status,
+                })
+            });
+            Ok((source, original, result))
         });
         cx.spawn(async move |entity, cx| {
             let done = task.await;
             let _ = entity.update(cx, |view, cx| {
                 view.tracing = false;
                 if view.revision.load(Ordering::Relaxed) != id {
-                    view.refresh(cx);
+                    if view.result.is_none() && !view.converting {
+                        view.trace_current(cx);
+                    }
                     return;
                 }
                 match done {
-                    Ok((out, rendered, status)) => {
-                        view.status = status;
-                        view.result = Some(out);
-                        match rendered {
-                            Ok(image) => view.preview = Some(image),
-                            Err(e) => view.status.push_str(&format!("  ·  ASS preview: {e}")),
+                    Ok((source, original, result)) => {
+                        view.source = Some(source);
+                        view.input = Some(original);
+                        match result {
+                            Ok(preview) => {
+                                view.status = preview.status.clone();
+                                view.result = Some(preview);
+                            }
+                            Err(e) => view.status = e,
                         }
                     }
                     Err(e) => view.status = e,
@@ -88,9 +165,18 @@ impl Editor {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut first) = self.result.take() else {
+        let Some(current) = &self.result else {
             return;
         };
+        if self.converting {
+            return;
+        }
+        let mut previews: BTreeMap<_, _> = self
+            .cached
+            .iter()
+            .map(|(&i, p)| (i, p.lines.clone()))
+            .collect();
+        previews.insert(self.frame, current.lines.clone());
         self.converting = true;
         self.menu = None;
         self.field = None;
@@ -98,12 +184,38 @@ impl Editor {
         let revision = self.revision.clone();
         let id = revision.load(Ordering::Relaxed);
         self.status = "Converting…".into();
+        let completed = self.completed_frames.clone();
+        completed.store(0, Ordering::Relaxed);
+        if !request.sequence.is_empty() {
+            cx.spawn(async move |view, cx| {
+                let mut last = 0;
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(120))
+                        .await;
+                    let active = view.update(cx, |v, cx| {
+                        let done = v.completed_frames.load(Ordering::Relaxed);
+                        if done != last {
+                            last = done;
+                            cx.notify();
+                        }
+                        v.converting
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let task = cx.background_executor().spawn(async move {
-            let result = request.converted(&mut first, || revision.load(Ordering::Relaxed) == id);
-            (result, first)
+            request.converted(previews, |frames| {
+                completed.store(frames, Ordering::Relaxed);
+                revision.load(Ordering::Relaxed) == id
+            })
         });
         cx.spawn_in(window, async move |entity, cx| {
-            let (result, first) = task.await;
+            let result = task.await;
             let _ = entity.update_in(cx, |v, w, cx| {
                 if v.revision.load(Ordering::Relaxed) != id {
                     return;
@@ -115,7 +227,6 @@ impl Editor {
                     }
                     Err(e) => {
                         v.converting = false;
-                        v.result = Some(first);
                         v.status = e;
                         cx.notify();
                     }
@@ -175,6 +286,17 @@ fn panel(label: &'static str, image: Option<Arc<RenderImage>>) -> gpui::Div {
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let request = &self.request;
+        let path = if self.frame == 0 {
+            &request.source
+        } else {
+            &request.sequence[self.frame - 1]
+        };
+        let opaque = self
+            .source
+            .as_ref()
+            .map(|s| s.opaque_raster)
+            .or_else(|| self.result.as_ref().map(|p| p.opaque))
+            .unwrap_or(false);
         let trace = if request.pixel {
             "Pixel boundaries"
         } else {
@@ -192,9 +314,7 @@ impl Render for Editor {
             .text_color(rgb(0xf0eee9))
             .child(
                 div().text_xl().child(
-                    request
-                        .source
-                        .file_name()
+                    path.file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned(),
@@ -206,99 +326,144 @@ impl Render for Editor {
                     .flex_1()
                     .min_h_0()
                     .gap_3()
-                    .child(panel("Original", Some(self.input.clone())))
-                    .child(panel("ASS", self.preview.clone())),
+                    .child(panel("Original", self.input.clone()))
+                    .child(panel(
+                        "ASS",
+                        self.result.as_ref().and_then(|p| p.rendered.clone()),
+                    )),
             )
-            .when(!self.converting, |page| page.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(button(trace).on_click(cx.listener(|v, _, _, cx| {
-                        v.request.pixel = !v.request.pixel;
-                        v.menu = None;
-                        v.field = None;
-                        v.refresh(cx);
-                    })))
-                    .when(self.source.opaque_raster && !request.pixel, |d| {
-                        let group = |label| div().flex().items_center().gap_2().child(label);
-                        let precision = group("Color bits")
-                            .child(button("−").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.color_precision = (v.request.color_precision - 1).max(1);
-                                v.refresh(cx);
-                            })))
-                            .child(request.color_precision.to_string())
-                            .child(button("+").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.color_precision = (v.request.color_precision + 1).min(8);
-                                v.refresh(cx);
-                            })));
-                        let speckle = group("Speckle")
-                            .child(button("Less").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.filter_speckle =
-                                    v.request.filter_speckle.saturating_sub(1);
-                                v.refresh(cx);
-                            })))
-                            .child(request.filter_speckle.to_string())
-                            .child(button("More").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.filter_speckle = (v.request.filter_speckle + 1).min(128);
-                                v.refresh(cx);
-                            })));
-                        let corner = group("Corner")
-                            .child(button("−5°").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.corner = (v.request.corner - 5).max(0);
-                                v.refresh(cx);
-                            })))
-                            .child(request.corner.to_string())
-                            .child(button("+5°").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.corner = (v.request.corner + 5).min(180);
-                                v.refresh(cx);
-                            })));
-                        let simplify = group("Simplify")
-                            .child(button("Finer").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.simplify = (v.request.simplify - 0.5).max(1.);
-                                v.refresh(cx);
-                            })))
-                            .child(request.simplify.to_string())
-                            .child(button("Coarser").on_click(cx.listener(|v, _, _, cx| {
-                                v.request.simplify = (v.request.simplify + 0.5).min(30.);
-                                v.refresh(cx);
-                            })));
-                        d.child(precision).child(speckle).child(corner).child(simplify)
-                    }),
-            ))
-            .when(request.advanced && !self.converting, |d| d.child(self.controls(cx)))
-            .when(!request.sequence.is_empty(), |d| {
-                d.child(format!(
-                    "Frame 1 of {} · sequence preview",
-                    request.sequence.len() + 1
-                ))
+            .when(!self.converting, |page| {
+                page.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(button(trace).on_click(cx.listener(|v, _, _, cx| {
+                            v.request.pixel = !v.request.pixel;
+                            v.menu = None;
+                            v.field = None;
+                            v.refresh(cx);
+                        })))
+                        .when(opaque && !request.pixel, |d| {
+                            let group = |label| div().flex().items_center().gap_2().child(label);
+                            let precision = group("Color bits")
+                                .child(button("−").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.color_precision =
+                                        (v.request.color_precision - 1).max(1);
+                                    v.refresh(cx);
+                                })))
+                                .child(request.color_precision.to_string())
+                                .child(button("+").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.color_precision =
+                                        (v.request.color_precision + 1).min(8);
+                                    v.refresh(cx);
+                                })));
+                            let speckle = group("Speckle")
+                                .child(button("Less").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.filter_speckle =
+                                        v.request.filter_speckle.saturating_sub(1);
+                                    v.refresh(cx);
+                                })))
+                                .child(request.filter_speckle.to_string())
+                                .child(button("More").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.filter_speckle =
+                                        (v.request.filter_speckle + 1).min(128);
+                                    v.refresh(cx);
+                                })));
+                            let corner = group("Corner")
+                                .child(button("−5°").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.corner = (v.request.corner - 5).max(0);
+                                    v.refresh(cx);
+                                })))
+                                .child(request.corner.to_string())
+                                .child(button("+5°").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.corner = (v.request.corner + 5).min(180);
+                                    v.refresh(cx);
+                                })));
+                            let simplify = group("Simplify")
+                                .child(button("Finer").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.simplify = (v.request.simplify - 0.5).max(1.);
+                                    v.refresh(cx);
+                                })))
+                                .child(request.simplify.to_string())
+                                .child(button("Coarser").on_click(cx.listener(|v, _, _, cx| {
+                                    v.request.simplify = (v.request.simplify + 0.5).min(30.);
+                                    v.refresh(cx);
+                                })));
+                            d.child(precision)
+                                .child(speckle)
+                                .child(corner)
+                                .child(simplify)
+                        }),
+                )
             })
-            .child(self.status.clone())
+            .when(request.advanced && !self.converting, |d| {
+                d.child(self.controls(cx))
+            })
+            .when(!request.sequence.is_empty() && !self.converting, |page| {
+                let last = request.sequence.len();
+                let mut row = div().flex().items_center().gap_2().child(format!(
+                    "Frame {} of {}",
+                    self.frame + 1,
+                    last + 1
+                ));
+                for (label, frame) in [("First", 0), ("Middle", last / 2), ("Last", last)] {
+                    if label == "Middle" && last == 1 {
+                        continue;
+                    }
+                    row = row.child(if frame == self.frame {
+                        button(label).bg(rgb(0x53504a)).cursor_default()
+                    } else {
+                        button(label).on_click(cx.listener(move |v, _, _, cx| v.seek(frame, cx)))
+                    });
+                }
+                page.child(row)
+            })
+            .when(self.converting && !request.sequence.is_empty(), |page| {
+                let done = self.completed_frames.load(Ordering::Relaxed);
+                let total = request.sequence.len() + 1;
+                page.child(format!("Converted {done} / {total} frames"))
+                    .child(
+                        div().w_full().h(px(5.)).bg(rgb(0x33373e)).child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(done as f32 / total as f32))
+                                .bg(rgb(0xf6ab55)),
+                        ),
+                    )
+            })
+            .when(!self.converting || request.sequence.is_empty(), |page| {
+                page.child(self.status.clone())
+            })
             .child(
                 div()
                     .flex()
                     .gap_2()
                     .justify_end()
-                    .when(!self.converting, |row| row.child(
-                        button(if request.advanced {
-                            "Basic options"
-                        } else {
-                            "Advanced options"
-                        })
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.request.advanced = !v.request.advanced;
-                            v.field = None;
-                            v.menu = None;
-                            v.refresh(cx);
-                        })),
-                    ))
+                    .when(!self.converting, |row| {
+                        row.child(
+                            button(if request.advanced {
+                                "Basic options"
+                            } else {
+                                "Advanced options"
+                            })
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.request.advanced = !v.request.advanced;
+                                v.field = None;
+                                v.menu = None;
+                                v.refresh(cx);
+                            })),
+                        )
+                    })
                     .child(button("Cancel").on_click(|_, w, _| w.remove_window()))
-                    .child(if self.result.is_some() && self.field.is_none() {
-                        button("Apply").on_click(cx.listener(|v, _, w, cx| v.apply(w, cx)))
-                    } else {
-                        button("Apply").cursor_default().opacity(0.45)
-                    }),
+                    .child(
+                        if !self.converting && self.result.is_some() && self.field.is_none() {
+                            button("Apply").on_click(cx.listener(|v, _, w, cx| v.apply(w, cx)))
+                        } else {
+                            button("Apply").cursor_default().opacity(0.45)
+                        },
+                    ),
             )
     }
 }
@@ -327,14 +492,16 @@ pub(super) fn edit(request: Request) -> Result<Value, String> {
                 cx.new(|cx| {
                     let mut view = Editor {
                         request,
-                        source,
-                        input,
+                        frame: 0,
+                        source: Some(source),
+                        input: Some(input),
                         result: None,
-                        preview: None,
+                        cached: BTreeMap::new(),
                         status: String::new(),
                         revision: Arc::new(AtomicU64::new(0)),
                         tracing: false,
                         converting: false,
+                        completed_frames: Arc::default(),
                         focus: cx.focus_handle(),
                         field: None,
                         menu: None,
